@@ -1,0 +1,97 @@
+{
+  "name": "@rahulchoudhary05/durabolt",
+  "version": "0.1.0",
+  "description": "Durable side-effects for Node.js: exactly-once idempotency, a transactional outbox, and reliable signed webhooks — on the database you already have. No extra server, no SaaS.",
+  "keywords": [
+    "idempotency",
+    "idempotent",
+    "transactional-outbox",
+    "outbox",
+    "exactly-once",
+    "webhooks",
+    "reliability",
+    "durable",
+    "retry",
+    "postgres",
+    "queue",
+    "distributed-systems",
+    "backend"
+  ],
+  "license": "MIT",
+  "author": "Rahul Choudhary <rahulchoudhary21>",
+  "homepage": "https://github.com/RahulChoudhary05/durabolt#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RahulChoudhary05/durabolt.git"
+  },
+  "bugs": {
+    "url": "https://github.com/RahulChoudhary05/durabolt/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    },
+    "./postgres": {
+      "types": "./dist/stores/postgres.d.ts",
+      "import": "./dist/stores/postgres.js",
+      "require": "./dist/stores/postgres.cjs"
+    },
+    "./express": {
+      "types": "./dist/adapters/express.d.ts",
+      "import": "./dist/adapters/express.js",
+      "require": "./dist/adapters/express.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "tsc --noEmit",
+    "clean": "rimraf dist",
+    "prepublishOnly": "npm run clean && npm run build && npm run test",
+    "example:express": "tsx examples/express-payments.ts"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^20.14.9",
+    "@types/pg": "^8.11.6",
+    "express": "^4.19.2",
+    "pg": "^8.12.0",
+    "rimraf": "^5.0.7",
+    "tsup": "^8.1.0",
+    "tsx": "^4.16.0",
+    "typescript": "^5.5.3",
+    "vitest": "^1.6.0"
+  },
+  "peerDependencies": {
+    "express": "^4.0.0 || ^5.0.0",
+    "pg": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "express": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    }
+  }
+}

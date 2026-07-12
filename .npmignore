@@ -1,0 +1,13 @@
+# Source & tooling are not needed in the published tarball (dist is prebuilt).
+src/
+test/
+examples/
+.github/
+tsconfig.json
+tsup.config.ts
+vitest.config.ts
+.gitignore
+*.tsbuildinfo
+coverage/
+.env
+.env.*
