@@ -5,6 +5,7 @@ export default defineConfig({
     index: "src/index.ts",
     "stores/postgres": "src/stores/postgres.ts",
     "adapters/express": "src/adapters/express.ts",
+    "conformance/index": "src/conformance/index.ts",
   },
   format: ["esm", "cjs"],
   dts: true,

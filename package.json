@@ -47,6 +47,11 @@
       "import": "./dist/adapters/express.js",
       "require": "./dist/adapters/express.cjs"
     },
+    "./conformance": {
+      "types": "./dist/conformance/index.d.ts",
+      "import": "./dist/conformance/index.js",
+      "require": "./dist/conformance/index.cjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -68,7 +73,11 @@
     "lint": "tsc --noEmit",
     "clean": "rimraf dist",
     "prepublishOnly": "npm run clean && npm run build && npm run test",
-    "example:express": "tsx examples/express-payments.ts"
+    "example:express": "tsx examples/express-payments.ts",
+    "example:production": "tsx examples/stripe-production-flow.ts",
+    "benchmark": "tsx benchmark/benchmark.ts",
+    "test:chaos": "vitest run --config vitest.chaos.config.ts",
+    "test:chaos:install": "DOTENV_CONFIG_PATH=.env.chaos node -e \"const{c}=require('pg');const p=new c(process.env.DATABASE_URL||'postgres://postgres:postgres@localhost:5432/postgres');p.query(require('fs').readFileSync('chaos/setup.sql','utf8')).then(()=>{console.log('done');process.exit()}).catch(e=>{console.error(e);process.exit(1)})\""
   },
   "devDependencies": {
     "@types/express": "^4.17.21",
