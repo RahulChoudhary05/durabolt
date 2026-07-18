@@ -137,6 +137,11 @@ What actually happens when you call this:
 
 ### 2 · Transactional outbox — kill the dual-write bug
 
+> **Note:** `tx.query(...)` runs raw SQL, so this atomic example requires the
+> `PostgresStore` (`import { PostgresStore } from "@rahulchoudhary05/durabolt/postgres"`).
+> `MemoryStore` has no SQL layer — use it for the idempotency and webhook
+> primitives in dev, and switch to Postgres to exercise the transactional outbox.
+
 ```ts
 import { Outbox } from "@rahulchoudhary05/durabolt";
 
@@ -324,6 +329,27 @@ app.get("/health", async (req, res) => {
 ### Backup and recovery
 
 durabolt's data lives in your own Postgres database, so ordinary Postgres backup procedures apply. To re-drive dead-lettered messages: query `SELECT * FROM durabolt_outbox WHERE status = 'dead'`, fix whatever caused the failure, then reset those rows to `status = 'pending', attempts = 0`.
+
+### Crash recovery for in-flight keys
+
+If a process reserves an idempotency key and then dies mid-operation, that key must not stay locked until its result TTL (default 24h). `once()` guards against this: while your `fn` runs it **heartbeats** the reservation, and a caller that finds a reservation untouched past `staleAfterMs` (default 30s) may reclaim it and run the operation. Tune it to sit safely above your slowest operation:
+
+```ts
+await once(store, key, fn, { staleAfterMs: 60_000 }); // reclaim after 60s of silence
+```
+
+The Express `idempotency()` middleware exposes the same `staleAfterMs` option, but the HTTP path does not heartbeat — set it above your longest request time, or leave it unset to keep a key reserved until its TTL.
+
+### Retention / cleanup
+
+Delivered outbox rows and expired idempotency records accumulate over time. Both stores expose `purge()` — run it periodically (cron, or `processOnce()`-adjacent) to keep the tables lean. Dead-lettered messages are **never** purged, so you can always inspect and replay them.
+
+```ts
+const { outboxDeleted, idempotencyDeleted } = await store.purge({
+  deliveredOlderThanMs: 7 * 24 * 60 * 60 * 1000, // drop delivered rows after 7 days
+  expiredIdempotency: true,                       // drop expired idempotency records
+});
+```
 
 ### Security in production
 

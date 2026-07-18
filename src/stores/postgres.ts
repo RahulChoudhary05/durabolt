@@ -7,6 +7,7 @@ import type {
   OutboxCounts,
   OutboxMessage,
   OutboxStatus,
+  PurgeResult,
   SqlTx,
   Store,
   Tx,
@@ -102,15 +103,26 @@ export class PostgresStore implements Store {
 
   // ---- idempotency ----
 
-  async idempotencyBegin(key: string, ttlMs: number | null): Promise<IdempotencyBeginResult> {
+  async idempotencyBegin(
+    key: string,
+    ttlMs: number | null,
+    staleAfterMs?: number,
+  ): Promise<IdempotencyBeginResult> {
     const ts = this.clock();
     const expiresAt = ttlMs === null ? null : ts + ttlMs;
+    const staleBefore = staleAfterMs === undefined ? null : ts - staleAfterMs;
 
-    // Drop an expired reservation so the key can be reused.
+    // Drop a reservation that is safe to reclaim: either the result has expired,
+    // or it is a `pending` reservation whose holder went silent past the stale
+    // window (crash recovery — otherwise the key would block until the TTL).
     await this.pool.query(
       `DELETE FROM durabolt_idempotency
-       WHERE key = $1 AND expires_at IS NOT NULL AND expires_at <= $2`,
-      [key, ts],
+       WHERE key = $1
+         AND (
+           (expires_at IS NOT NULL AND expires_at <= $2)
+           OR ($3::bigint IS NOT NULL AND status = 'pending' AND updated_at <= $3::bigint)
+         )`,
+      [key, ts, staleBefore],
     );
 
     const inserted = await this.pool.query(
@@ -131,7 +143,7 @@ export class PostgresStore implements Store {
     const row = existing.rows[0] as Row | undefined;
     if (!row) {
       // Lost a race with a concurrent expiry/delete — retry the reservation.
-      return this.idempotencyBegin(key, ttlMs);
+      return this.idempotencyBegin(key, ttlMs, staleAfterMs);
     }
     if (row["status"] === "completed") {
       return { status: "completed", response: row["response"] };
@@ -152,6 +164,13 @@ export class PostgresStore implements Store {
 
   async idempotencyFail(key: string): Promise<void> {
     await this.pool.query(`DELETE FROM durabolt_idempotency WHERE key = $1`, [key]);
+  }
+
+  async idempotencyHeartbeat(key: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE durabolt_idempotency SET updated_at = $2 WHERE key = $1 AND status = 'pending'`,
+      [key, this.clock()],
+    );
   }
 
   async idempotencyGet(key: string): Promise<IdempotencyRecord | null> {
@@ -296,6 +315,40 @@ export class PostgresStore implements Store {
       if (status in counts) counts[status] = Number(row["count"]);
     }
     return counts;
+  }
+
+  /**
+   * Delete old rows so the tables do not grow unbounded. Removes delivered
+   * outbox messages older than `deliveredOlderThanMs` and expired idempotency
+   * records. Returns how many rows of each kind were removed. Run periodically
+   * (e.g. from a cron) in long-lived deployments. Dead-lettered messages are
+   * never purged — they are kept for inspection and manual replay.
+   */
+  async purge(
+    options: { deliveredOlderThanMs?: number; expiredIdempotency?: boolean } = {},
+  ): Promise<PurgeResult> {
+    const ts = this.clock();
+    const result: PurgeResult = { outboxDeleted: 0, idempotencyDeleted: 0 };
+
+    if (options.deliveredOlderThanMs !== undefined) {
+      const outbox = await this.pool.query(
+        `DELETE FROM durabolt_outbox
+         WHERE status = 'delivered' AND updated_at <= $1`,
+        [ts - options.deliveredOlderThanMs],
+      );
+      result.outboxDeleted = outbox.rowCount ?? 0;
+    }
+
+    if (options.expiredIdempotency !== false) {
+      const idem = await this.pool.query(
+        `DELETE FROM durabolt_idempotency
+         WHERE expires_at IS NOT NULL AND expires_at <= $1`,
+        [ts],
+      );
+      result.idempotencyDeleted = idem.rowCount ?? 0;
+    }
+
+    return result;
   }
 }
 

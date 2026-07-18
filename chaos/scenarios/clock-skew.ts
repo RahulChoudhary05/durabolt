@@ -11,6 +11,9 @@ describe("Clock skew resilience", () => {
     const url = process.env.DATABASE_URL;
     if (!url) throw new Error("DATABASE_URL required");
     pool = new pg.Pool({ connectionString: url });
+    // Start from a clean slate — these tests use fixed row ids, so leftovers from
+    // a previous run would otherwise collide on the primary key.
+    await resetDb();
     server = await createWebhookServer();
   });
 
@@ -139,8 +142,6 @@ describe("Clock skew resilience", () => {
         server.url,
         "test-secret",
         Date.now(),
-        3,
-        0,
         Date.now(),
       ],
     );

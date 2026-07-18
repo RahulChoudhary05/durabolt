@@ -26,6 +26,14 @@ export interface IdempotencyMiddlewareOptions {
   waitForPendingMs?: number;
   /** Poll interval while waiting, in ms. Default 50. */
   pollIntervalMs?: number;
+  /**
+   * If set, a `pending` reservation left behind by a crashed request becomes
+   * reclaimable after this many ms (crash recovery). Unlike the `once()` helper,
+   * the HTTP path does not heartbeat, so set this safely above your longest
+   * expected request time. Left unset by default: a pending key stays reserved
+   * until its `ttlMs` expires.
+   */
+  staleAfterMs?: number;
 }
 
 /**
@@ -46,6 +54,7 @@ export function idempotency(
   const scope = options.scope ?? ((req: Request) => `${req.method}:${req.originalUrl}`);
   const waitForPendingMs = options.waitForPendingMs ?? 10_000;
   const pollIntervalMs = options.pollIntervalMs ?? 50;
+  const staleAfterMs = options.staleAfterMs;
 
   return function idempotencyHandler(req: Request, res: Response, next: NextFunction): void {
     const rawKey = req.headers[header];
@@ -59,7 +68,7 @@ export function idempotency(
     void (async () => {
       let begin;
       try {
-        begin = await store.idempotencyBegin(storeKey, ttlMs);
+        begin = await store.idempotencyBegin(storeKey, ttlMs, staleAfterMs);
       } catch (error) {
         next(error);
         return;

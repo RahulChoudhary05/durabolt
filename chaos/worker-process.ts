@@ -1,124 +1,78 @@
 /**
  * Worker child process for chaos tests.
  *
- * Environment variables:
- *   CHAOS_WORKER_LABEL  - name for logging
- *   CHAOS_CLAIM_ID      - if set, worker will only claim+deliver this specific message
- *   CHAOS_SLOW_MS       - artificial delay before marking delivered (to simulate in-flight work)
+ * This drives durabolt's REAL Outbox/PostgresStore against a real database, so
+ * the chaos suite exercises the library itself (claiming via FOR UPDATE SKIP
+ * LOCKED, signed webhook delivery, backoff/retry, dead-lettering) — not a
+ * hand-rolled reimplementation.
  *
- * The worker:
- *   1. Connects to Postgres via DATABASE_URL
- *   2. Claims due messages from durabolt_outbox
- *   3. Delivers them (handler or webhook)
- *   4. Sends "delivered:<id>" IPC message on success
- *   5. Sends "failed:<id>:<err>" IPC message on failure
+ * Environment variables:
+ *   CHAOS_WORKER_LABEL   - name for logging
+ *   CHAOS_CLAIM_ID       - if set, run until THIS message is delivered/dead, then exit
+ *   CHAOS_LEASE_MS       - claim lease, in ms (default 800 — short so recovery is fast)
+ *   CHAOS_HTTP_TIMEOUT_MS- per-attempt webhook timeout (default 5000)
+ *   CHAOS_MAX_RUN_MS     - safety cap on total run time (default 20000)
+ *
+ * The worker loops `processOnce()` until its exit condition, then closes cleanly.
+ * A SIGKILL mid-delivery simply drops the process; the committed lease expires
+ * and another worker re-claims the message.
  */
 
-import pg from "pg";
+import { Outbox } from "../src/outbox.js";
+import { PostgresStore } from "../src/stores/postgres.js";
 
 async function main() {
   const label = process.env.CHAOS_WORKER_LABEL ?? "unknown";
   const claimId = process.env.CHAOS_CLAIM_ID ?? null;
-  const slowMs = Number(process.env.CHAOS_SLOW_MS ?? "0");
+  const leaseMs = Number(process.env.CHAOS_LEASE_MS ?? "800");
+  const httpTimeoutMs = Number(process.env.CHAOS_HTTP_TIMEOUT_MS ?? "5000");
+  const maxRunMs = Number(process.env.CHAOS_MAX_RUN_MS ?? "20000");
+
   const url = process.env.DATABASE_URL;
   if (!url) {
     process.send?.({ type: "error", message: "DATABASE_URL not set" });
     process.exit(1);
   }
 
-  const pool = new pg.Pool({ connectionString: url });
+  const store = new PostgresStore({ connectionString: url });
+  const outbox = new Outbox(store, {
+    leaseMs,
+    batchSize: 5,
+    httpTimeoutMs,
+    backoff: { baseMs: 100, maxMs: 1000, jitter: 0 },
+    onError: () => undefined,
+    onDeadLetter: () => undefined,
+  });
 
+  const deadline = Date.now() + maxRunMs;
   try {
-    const now = Date.now();
+    for (;;) {
+      if (Date.now() > deadline) break;
 
-    // Claim a single message (the one specified, or any due)
-    let message: { id: string; topic: string; payload: unknown; url: string | null; secret: string | null } | null = null;
-
-    if (claimId) {
-      // Claim a specific message by id
-      const claim = await pool.query(
-        `UPDATE durabolt_outbox
-         SET available_at = $1, updated_at = $1
-         WHERE id IN (
-           SELECT id FROM durabolt_outbox
-           WHERE id = $2 AND status = 'pending' AND available_at <= $3
-           FOR UPDATE SKIP LOCKED
-         )
-         RETURNING *`,
-        [now + 60000, claimId, now],
-      );
-      message = claim.rows[0] as any ?? null;
-    } else {
-      // Claim the first due message
-      const claim = await pool.query(
-        `UPDATE durabolt_outbox
-         SET available_at = $1, updated_at = $1
-         WHERE id IN (
-           SELECT id FROM durabolt_outbox
-           WHERE status = 'pending' AND available_at <= $2
-           ORDER BY available_at
-           FOR UPDATE SKIP LOCKED
-           LIMIT 1
-         )
-         RETURNING *`,
-        [now + 60000, now],
-      );
-      message = claim.rows[0] as any ?? null;
-    }
-
-    if (!message) {
-      process.send?.({ type: "info", label, message: "no message to claim" });
-      await pool.end();
-      process.exit(0);
-    }
-
-    process.send?.({ type: "claimed", label, messageId: message.id });
-
-    // Simulate slow delivery if configured
-    if (slowMs > 0) {
-      await new Promise((r) => setTimeout(r, slowMs));
-    }
-
-    // Deliver: for webhook messages, POST; for topic messages, just resolve
-    if (message.url) {
-      const body = JSON.stringify(message.payload ?? {});
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-
-      try {
-        const resp = await fetch(message.url, {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "durabolt-id": message.id,
-          },
-          body,
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        process.send?.({ type: "delivered", label, messageId: message.id });
-      } catch (err: any) {
-        clearTimeout(timer);
-        throw err;
+      const result = await outbox.processOnce();
+      if (result.delivered > 0) {
+        process.send?.({ type: "delivered", label, count: result.delivered });
       }
-    }
 
-    // Mark delivered
-    await pool.query(
-      `UPDATE durabolt_outbox SET status = 'delivered', updated_at = $2 WHERE id = $1`,
-      [message.id, Date.now()],
-    );
-    process.send?.({ type: "delivered", label, messageId: message.id });
-  } catch (err: any) {
-    process.send?.({ type: "failed", label, error: err.message });
+      if (claimId) {
+        const msg = await store.outboxGet(claimId);
+        if (!msg || msg.status === "delivered" || msg.status === "dead") break;
+      } else {
+        const counts = await store.outboxCounts();
+        if (counts.pending === 0) break;
+      }
+
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  } catch (err: unknown) {
+    process.send?.({ type: "error", message: (err as Error)?.message ?? String(err) });
   } finally {
-    await pool.end();
+    await store.close().catch(() => undefined);
     process.exit(0);
   }
 }
 
 main().catch((err) => {
-  process.send?.({ type: "error", message: err.message });
+  process.send?.({ type: "error", message: err?.message ?? String(err) });
   process.exit(1);
 });

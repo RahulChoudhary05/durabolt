@@ -17,9 +17,23 @@ export interface OnceOptions {
   waitForPendingMs?: number;
   /** Poll interval while waiting on a concurrent duplicate, in ms. Default 50. */
   pollIntervalMs?: number;
+  /**
+   * How long a `pending` reservation may go untouched before another caller may
+   * reclaim it, in ms. This is what recovers a key whose holder crashed
+   * mid-operation instead of blocking it for the full `ttlMs`. While `fn` runs,
+   * `once` heartbeats the reservation so a legitimately slow call is never
+   * reclaimed. Default 30_000. Pass `null` to disable reclaim entirely.
+   */
+  staleAfterMs?: number | null;
+  /**
+   * How often to heartbeat the pending reservation while `fn` runs, in ms.
+   * Defaults to a third of `staleAfterMs` (min 1s). Ignored when reclaim is off.
+   */
+  heartbeatIntervalMs?: number;
 }
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_STALE_AFTER_MS = 30_000;
 
 /**
  * Run `fn` at most once for a given `key`.
@@ -31,7 +45,10 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
  * - If `fn` throws, the key is released so the operation can be retried.
  * - Concurrent duplicates wait for the in-flight call and share its result.
  *
- * The result must be JSON-serialisable (it is persisted to the store).
+ * The result must be JSON-serialisable (it is persisted to the store). Note that
+ * a resolved value of `undefined` is stored — and therefore replayed — as
+ * `null`, since JSON has no `undefined`. Return an explicit value if the caller
+ * distinguishes the two.
  *
  * @example
  * ```ts
@@ -49,8 +66,13 @@ export async function once<T>(
   const ttlMs = options.ttlMs === undefined ? DEFAULT_TTL_MS : options.ttlMs;
   const waitForPendingMs = options.waitForPendingMs ?? 10_000;
   const pollIntervalMs = options.pollIntervalMs ?? 50;
+  const staleAfterMs =
+    options.staleAfterMs === undefined ? DEFAULT_STALE_AFTER_MS : options.staleAfterMs;
+  const heartbeatMs =
+    options.heartbeatIntervalMs ??
+    Math.max(1000, Math.floor((staleAfterMs ?? 0) / 3));
 
-  const begin = await store.idempotencyBegin(key, ttlMs);
+  const begin = await store.idempotencyBegin(key, ttlMs, staleAfterMs ?? undefined);
 
   if (begin.status === "completed") {
     return begin.response as T;
@@ -61,6 +83,7 @@ export async function once<T>(
   }
 
   // status === "new" — we own the key and must execute.
+  const heartbeat = startHeartbeat(store, key, staleAfterMs, heartbeatMs);
   try {
     const result = await fn();
     await store.idempotencyComplete(key, result);
@@ -69,7 +92,29 @@ export async function once<T>(
     // Release the key so a subsequent request can retry the failed operation.
     await store.idempotencyFail(key);
     throw error;
+  } finally {
+    heartbeat();
   }
+}
+
+/**
+ * Periodically heartbeat a pending reservation while its operation runs. Returns
+ * a stop function. Disabled when reclaim is off. Heartbeat failures are ignored
+ * (a transient store error should not abort the user's operation).
+ */
+function startHeartbeat(
+  store: Store,
+  key: string,
+  staleAfterMs: number | null,
+  heartbeatMs: number,
+): () => void {
+  if (staleAfterMs === null || heartbeatMs <= 0) return () => undefined;
+  const timer = setInterval(() => {
+    void store.idempotencyHeartbeat(key).catch(() => undefined);
+  }, heartbeatMs);
+  // Never let the heartbeat keep the process alive on its own.
+  (timer as { unref?: () => void }).unref?.();
+  return () => clearInterval(timer);
 }
 
 /** Poll the store until a concurrently-executing duplicate resolves. */

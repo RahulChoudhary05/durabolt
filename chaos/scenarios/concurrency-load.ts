@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import { query, resetDb, cleanupDb } from "../helpers/postgres.js";
 import { createWebhookServer } from "../helpers/server.js";
 import { spawnWorker, killWorker, waitForDelivery } from "../helpers/worker.js";
@@ -9,6 +9,7 @@ describe("Concurrency load (10-50 workers against PostgresStore)", () => {
   afterAll(cleanupDb);
 
   it("delivers 100 messages with 20 concurrent workers", async () => {
+    await resetDb();
     const server = await createWebhookServer();
 
     // Insert 100 messages
@@ -77,10 +78,11 @@ describe("Concurrency load (10-50 workers against PostgresStore)", () => {
     for (let i = 0; i < 200; i++) {
       inserts.push(
         query(
-          `INSERT INTO durabolt_idempotency (key, response_data, status_code, created_at, expires_at)
-           VALUES ($1, $2, $3, $4, $5)
+          // Matches the real durabolt_idempotency schema: (key, status, response, ...)
+          `INSERT INTO durabolt_idempotency (key, status, response, created_at, updated_at, expires_at)
+           VALUES ($1, 'completed', $2::jsonb, $3, $3, $4)
            ON CONFLICT (key) DO NOTHING`,
-          [idempotencyKey, JSON.stringify({ result: "ok" }), 200, Date.now(), Date.now() + 86400000],
+          [idempotencyKey, JSON.stringify({ result: "ok" }), Date.now(), Date.now() + 86400000],
         ).catch(() => {}),
       );
     }

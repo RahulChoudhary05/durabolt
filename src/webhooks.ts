@@ -213,6 +213,14 @@ export async function deliverWebhook(
     clearTimeout(timer);
   }
 
+  // Drain/close the body so the underlying connection is released back to the
+  // pool promptly instead of lingering until GC (matters under high volume).
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* body already consumed or unsupported — nothing to release */
+  }
+
   if (!response.ok) {
     throw new DeliveryError(
       `POST ${message.url} returned HTTP ${response.status}`,

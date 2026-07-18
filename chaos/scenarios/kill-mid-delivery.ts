@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, afterAll } from "vitest";
 import { query, resetDb, cleanupDb } from "../helpers/postgres.js";
 import { spawnWorker, killWorker, waitForDelivery } from "../helpers/worker.js";
 import { createWebhookServer } from "../helpers/server.js";
@@ -9,8 +9,14 @@ describe("Kill -9 mid-delivery (HTTP POST)", () => {
   afterAll(cleanupDb);
 
   it("recovers and delivers message after worker is SIGKILLed mid-webhook", async () => {
-    // We need a webhook server that hangs (never responds) to keep the worker stuck in delivery
-    const server = await createWebhookServer({ hang: true });
+    await resetDb();
+    // Short lease so a crashed worker's message becomes re-claimable quickly.
+    process.env.CHAOS_LEASE_MS = "800";
+    // A server that DOES respond, but slowly — long enough that we can SIGKILL
+    // worker 1 while it is still waiting on the in-flight POST. (A server that
+    // hangs forever could never be delivered to by anyone, so "delivered" would
+    // be impossible by construction.)
+    const server = await createWebhookServer({ acceptAfter: 1200 });
 
     const messageId = UUID();
     await query(
@@ -19,28 +25,29 @@ describe("Kill -9 mid-delivery (HTTP POST)", () => {
       [messageId, "chaos-test", JSON.stringify({ test: "kill-mid-delivery" }), server.url, null, Date.now(), Date.now()],
     );
 
-    // Spawn a worker that will claim and hang on delivery
+    // Spawn a worker that claims the message and starts the slow delivery.
     const worker = spawnWorker("kill-mid-delivery", messageId);
 
-    // Give worker time to claim the message and start the hanging HTTP request
-    await new Promise((r) => setTimeout(r, 1000));
-
-    // SIGKILL the worker mid-delivery
-    killWorker(worker);
+    // Give the worker time to claim and start the in-flight POST (not yet answered).
     await new Promise((r) => setTimeout(r, 500));
 
-    // Verify a second worker can re-claim the message (lease should have expired)
+    // SIGKILL the worker mid-delivery.
+    killWorker(worker);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // A second worker re-claims once the lease expires and delivers for real.
     const worker2 = spawnWorker("recovery", messageId);
-    const status = await waitForDelivery(messageId, 10000);
+    const status = await waitForDelivery(messageId, 12000);
     killWorker(worker2);
 
-    // Close the hanging server
     await server.close();
 
     expect(status).toBe("delivered");
   }, 30000);
 
   it("increments attempts when worker dies mid-delivery", async () => {
+    await resetDb();
+    process.env.CHAOS_LEASE_MS = "800";
     const server = await createWebhookServer({ hang: true });
 
     const messageId = UUID();

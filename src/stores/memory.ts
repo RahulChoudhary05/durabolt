@@ -4,6 +4,7 @@ import type {
   NewOutboxMessage,
   OutboxCounts,
   OutboxMessage,
+  PurgeResult,
   Store,
   Tx,
 } from "../types.js";
@@ -41,15 +42,20 @@ export class MemoryStore implements Store {
 
   // ---- idempotency ----
 
-  async idempotencyBegin(key: string, ttlMs: number | null): Promise<IdempotencyBeginResult> {
+  async idempotencyBegin(
+    key: string,
+    ttlMs: number | null,
+    staleAfterMs?: number,
+  ): Promise<IdempotencyBeginResult> {
     const ts = this.clock();
     const existing = this.idem.get(key);
-    if (existing && !this.isExpired(existing, ts)) {
+    if (existing && !this.isExpired(existing, ts) && !this.isStalePending(existing, ts, staleAfterMs)) {
       if (existing.status === "completed") {
         return { status: "completed", response: jsonClone(existing.response) };
       }
       return { status: "pending" };
     }
+    // No live record, expired, or an abandoned pending reservation — (re)claim it.
     this.idem.set(key, {
       key,
       status: "pending",
@@ -79,6 +85,13 @@ export class MemoryStore implements Store {
     this.idem.delete(key);
   }
 
+  async idempotencyHeartbeat(key: string): Promise<void> {
+    const record = this.idem.get(key);
+    if (record && record.status === "pending") {
+      record.updatedAt = this.clock();
+    }
+  }
+
   async idempotencyGet(key: string): Promise<IdempotencyRecord | null> {
     const ts = this.clock();
     const record = this.idem.get(key);
@@ -88,6 +101,19 @@ export class MemoryStore implements Store {
 
   private isExpired(record: IdempotencyRecord, ts: number): boolean {
     return record.expiresAt !== null && record.expiresAt <= ts;
+  }
+
+  /** A pending reservation is abandoned if untouched within the stale window. */
+  private isStalePending(
+    record: IdempotencyRecord,
+    ts: number,
+    staleAfterMs: number | undefined,
+  ): boolean {
+    return (
+      staleAfterMs !== undefined &&
+      record.status === "pending" &&
+      record.updatedAt + staleAfterMs <= ts
+    );
   }
 
   // ---- outbox ----
@@ -185,6 +211,40 @@ export class MemoryStore implements Store {
     const counts: OutboxCounts = { pending: 0, delivered: 0, dead: 0 };
     for (const message of this.messages.values()) counts[message.status]++;
     return counts;
+  }
+
+  /**
+   * Delete old rows so the store does not grow unbounded. Removes delivered
+   * outbox messages older than `deliveredOlderThanMs` and expired idempotency
+   * records. Returns how many rows of each kind were removed. Run periodically
+   * (e.g. from a cron) in long-lived deployments.
+   */
+  async purge(
+    options: { deliveredOlderThanMs?: number; expiredIdempotency?: boolean } = {},
+  ): Promise<PurgeResult> {
+    const ts = this.clock();
+    const result: PurgeResult = { outboxDeleted: 0, idempotencyDeleted: 0 };
+
+    const cutoff = options.deliveredOlderThanMs;
+    if (cutoff !== undefined) {
+      for (const [id, message] of this.messages) {
+        if (message.status === "delivered" && message.updatedAt <= ts - cutoff) {
+          this.messages.delete(id);
+          result.outboxDeleted++;
+        }
+      }
+    }
+
+    if (options.expiredIdempotency !== false) {
+      for (const [key, record] of this.idem) {
+        if (this.isExpired(record, ts)) {
+          this.idem.delete(key);
+          result.idempotencyDeleted++;
+        }
+      }
+    }
+
+    return result;
   }
 
   private clone(message: OutboxMessage): OutboxMessage {

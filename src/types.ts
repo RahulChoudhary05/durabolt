@@ -86,6 +86,14 @@ export interface OutboxCounts {
   dead: number;
 }
 
+/** How many rows a {@link Store.purge}-style maintenance sweep removed. */
+export interface PurgeResult {
+  /** Delivered outbox messages deleted. */
+  outboxDeleted: number;
+  /** Expired idempotency records deleted. */
+  idempotencyDeleted: number;
+}
+
 /**
  * The single dependency durabolt needs. Implement this to back durabolt with
  * any database. Ships with an in-memory store and a Postgres store.
@@ -97,12 +105,30 @@ export interface Store {
   close(): Promise<void>;
 
   // ---- idempotency ----
-  /** Atomically reserve `key`. Returns the current state of the key. */
-  idempotencyBegin(key: string, ttlMs: number | null): Promise<IdempotencyBeginResult>;
+  /**
+   * Atomically reserve `key`. Returns the current state of the key.
+   *
+   * `staleAfterMs`, when provided, makes a `pending` reservation reclaimable if
+   * it has not been touched (created or heart-beaten) within that window — this
+   * is how a crashed holder is recovered instead of blocking the key for the
+   * full result TTL. Pass `undefined` to disable reclaim (a pending key then
+   * stays pending until it expires).
+   */
+  idempotencyBegin(
+    key: string,
+    ttlMs: number | null,
+    staleAfterMs?: number,
+  ): Promise<IdempotencyBeginResult>;
   /** Mark `key` completed and persist its response. */
   idempotencyComplete(key: string, response: unknown): Promise<void>;
   /** Remove `key` so the operation can be retried after a failure. */
   idempotencyFail(key: string): Promise<void>;
+  /**
+   * Keep a `pending` reservation alive while its operation is still running, so
+   * a long call is not mistaken for a crashed holder and reclaimed. No-op if the
+   * key is not currently pending.
+   */
+  idempotencyHeartbeat(key: string): Promise<void>;
   /** Read the raw record (used for polling concurrent duplicates). */
   idempotencyGet(key: string): Promise<IdempotencyRecord | null>;
 

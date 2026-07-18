@@ -1,11 +1,14 @@
 import { describe, it, expect, afterAll } from "vitest";
 import { query, resetDb, cleanupDb } from "../helpers/postgres.js";
 import { createWebhookServer } from "../helpers/server.js";
+import { Outbox } from "../../src/outbox.js";
+import { PostgresStore } from "../../src/stores/postgres.js";
 
 describe("Partial network failure (mid-HTTP-POST connection drop)", () => {
   afterAll(cleanupDb);
 
   it("recovers when webhook server closes connection mid-POST", async () => {
+    await resetDb();
     // Server that accepts connection but closes immediately
     const server = await createWebhookServer({ hang: false });
 
@@ -111,6 +114,7 @@ describe("Partial network failure (mid-HTTP-POST connection drop)", () => {
   }, 30000);
 
   it("does not lose message when server returns 500", async () => {
+    await resetDb();
     const server = await createWebhookServer({ rejectAfter: 1 });
 
     const messageId = crypto.randomUUID();
@@ -120,40 +124,25 @@ describe("Partial network failure (mid-HTTP-POST connection drop)", () => {
       [messageId, "network-fail", JSON.stringify({ test: "http-500" }), server.url, null, Date.now(), Date.now()],
     );
 
-    // Claim and attempt delivery
-    const claim = await query(
-      `UPDATE durabolt_outbox
-       SET available_at = $1, updated_at = $1
-       WHERE id IN (
-         SELECT id FROM durabolt_outbox
-         WHERE id = $2 AND status = 'pending' AND available_at <= $3
-         FOR UPDATE SKIP LOCKED
-       )
-       RETURNING *`,
-      [Date.now() + 60000, messageId, Date.now()],
-    );
+    // Drive one real delivery pass through durabolt. The 500 makes deliverWebhook
+    // throw, and the Outbox reschedules the message: attempts++ and status back to
+    // 'pending' with a backoff delay — never lost, never falsely delivered.
+    const store = new PostgresStore({ connectionString: process.env.DATABASE_URL });
+    const outbox = new Outbox(store, {
+      backoff: { baseMs: 100, maxMs: 1000, jitter: 0 },
+      httpTimeoutMs: 5000,
+    });
+    const pass = await outbox.processOnce();
+    await store.close();
 
-    if (claim.rows.length > 0) {
-      const msg = claim.rows[0] as any;
-      try {
-        const body = JSON.stringify(msg.payload ?? {});
-        const resp = await fetch(server.url, {
-          method: "POST",
-          headers: { "content-type": "application/json", "durabolt-id": messageId },
-          body,
-        });
-        // 500 causes the delivery to fail
-      } catch {}
-    }
-
-    // After failure (HTTP 500), the message should NOT be delivered
     const result = await query(
       `SELECT status, attempts FROM durabolt_outbox WHERE id = $1`,
       [messageId],
     );
     const row = result.rows[0] as { status: string; attempts: number } | undefined;
 
-    // The message should still be pending (available for retry)
+    expect(pass.retried).toBe(1);
+    // The message should still be pending (rescheduled for retry) with a bumped count.
     expect(row?.status).toBe("pending");
     expect(row?.attempts).toBeGreaterThanOrEqual(1);
 
