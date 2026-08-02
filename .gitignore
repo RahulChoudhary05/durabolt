@@ -10,3 +10,7 @@ coverage/
 .idea/
 *.tsbuildinfo
 .env.local
+
+# Local tooling binaries — never commit
+snyk.exe
+*.exe
