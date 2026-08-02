@@ -3,6 +3,23 @@
 All notable changes to this project are documented here. This project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-07-31
+
+### Fixed
+
+- **Published package no longer bundles the test framework.** `vitest` is now
+  marked external in the build, so `durabolt/conformance` ships as a tiny
+  wrapper instead of embedding all of vitest/chai/sinon (~4 MB) into the
+  tarball. This removes the third-party URL strings and code-anomaly the bundle
+  was flagged for, and cuts the published package size dramatically. `vitest` is
+  declared as an optional peer dependency — it is only needed if you use the
+  `conformance` suite, and it resolves from your own dev dependencies.
+
+### Changed
+
+- No API changes. Installing `@rahulchoudhary05/durabolt` still pulls in zero
+  runtime dependencies.
+
 ## [0.1.2] - 2026-07-18
 
 ### Changed

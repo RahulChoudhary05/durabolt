@@ -1,6 +1,6 @@
 {
   "name": "@rahulchoudhary05/durabolt",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Durable side-effects for Node.js: exactly-once idempotency, a transactional outbox, and reliable signed webhooks — on the database you already have. No extra server, no SaaS.",
   "keywords": [
     "idempotency",
@@ -116,13 +116,17 @@
   },
   "peerDependencies": {
     "express": "^4.0.0 || ^5.0.0",
-    "pg": "^8.0.0"
+    "pg": "^8.0.0",
+    "vitest": "^1.0.0 || ^2.0.0 || ^3.0.0"
   },
   "peerDependenciesMeta": {
     "express": {
       "optional": true
     },
     "pg": {
+      "optional": true
+    },
+    "vitest": {
       "optional": true
     }
   }

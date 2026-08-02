@@ -526,6 +526,11 @@ import { MyStore } from "./my-store";
 conformanceSuite({ name: "MyStore", factory: () => new MyStore() });
 ```
 
+> The kit is built on [Vitest](https://vitest.dev). Vitest is an **optional peer
+> dependency** — it is not bundled into durabolt and adds nothing to a normal
+> install; you only need it in your own dev dependencies (which you already have
+> if you write Vitest tests) to run the suite.
+
 It runs the idempotency lifecycle (reserve, complete, fail, expire, concurrent-begin) and the full outbox lifecycle (enqueue, claim, deliver, reschedule, dead-letter, counts) against your implementation. This is what turns "bring your own database" from a documentation promise into a provable guarantee — anyone can implement `Store` for MySQL, SQLite, or CockroachDB and prove it works by running this suite, without needing anyone to personally vouch for it.
 
 ### Why Postgres instead of standing up a queue?

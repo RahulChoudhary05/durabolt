@@ -14,8 +14,12 @@ export default defineConfig({
   treeshake: true,
   splitting: false,
   minify: false,
-  // Keep optional peers external so the core stays install-light.
-  external: ["pg", "express"],
+  // Keep optional peers external so the core stays install-light and we never
+  // bundle a third party's code into our tarball. `vitest` is only referenced by
+  // the `./conformance` test helper, which runs inside the consumer's own vitest
+  // process — bundling it would ship the entire test framework (chai/sinon/…) in
+  // the published package. Leave it external so it resolves at the consumer.
+  external: ["pg", "express", "vitest"],
   outExtension({ format }) {
     return { js: format === "cjs" ? ".cjs" : ".js" };
   },
