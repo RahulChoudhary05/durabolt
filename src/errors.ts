@@ -53,3 +53,23 @@ export class DeliveryError extends DuraboltError {
     this.status = status;
   }
 }
+
+/**
+ * Thrown by a workflow (see {@link runWorkflow}) for orchestration problems —
+ * an invalid or duplicate step name, or a rollback in which one or more
+ * compensations themselves failed. When compensation failed, {@link cause}
+ * holds the original error that triggered the rollback and
+ * {@link compensationErrors} lists the steps whose compensation threw.
+ */
+export class WorkflowError extends DuraboltError {
+  /** Per-step compensation failures, when a saga rollback did not fully succeed. */
+  readonly compensationErrors?: ReadonlyArray<{ step: string; error: unknown }>;
+  constructor(
+    message: string,
+    options?: { cause?: unknown; compensationErrors?: ReadonlyArray<{ step: string; error: unknown }> },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "WorkflowError";
+    if (options?.compensationErrors) this.compensationErrors = options.compensationErrors;
+  }
+}

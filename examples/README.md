@@ -25,3 +25,22 @@ It demonstrates, in a single process:
 
 Expected output includes `gateway was called 1 time(s) total (expected: 1)` and
 a verified webhook log line.
+
+## workflow-checkout.ts
+
+A durable-workflow demo (also in-memory, **no external services**) showing the
+`runWorkflow()` feature added in 0.1.5:
+
+```bash
+npm run example:workflow
+# or directly:
+npx tsx examples/workflow-checkout.ts
+```
+
+It demonstrates:
+
+1. **Resume after a crash** — a checkout "crashes" right after charging the
+   card; re-running the same workflow resumes at the next step and the gateway
+   is charged only **once** (`gateway charged 1 time(s) total`).
+2. **Saga rollback** — a booking whose ticketing step fails, so the payment is
+   refunded and the seat hold released automatically, in reverse order.

@@ -1,18 +1,28 @@
 # durabolt
 
+[![npm version](https://img.shields.io/npm/v/@rahulchoudhary05/durabolt.svg)](https://www.npmjs.com/package/@rahulchoudhary05/durabolt)
+[![npm provenance](https://img.shields.io/badge/npm-provenance-blue)](https://docs.npmjs.com/generating-provenance-statements)
+[![runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)](https://www.npmjs.com/package/@rahulchoudhary05/durabolt?activeTab=dependencies)
+[![types](https://img.shields.io/badge/types-included-blue)](https://www.npmjs.com/package/@rahulchoudhary05/durabolt)
+[![license](https://img.shields.io/npm/l/@rahulchoudhary05/durabolt.svg)](./LICENSE)
+
 **Your database already runs 24/7. Let it run your side-effects too.**
 
 durabolt is a zero-dependency Node.js library that makes risky backend operations — charges, emails, third-party API calls, webhooks — safe, correct, and self-healing, using nothing but the database you're already running.
 
 No broker. No workflow cluster. No SaaS you have to trust with your event stream. Just Postgres (or an in-memory store while you're building) — the boring, battle-tested piece of infrastructure that's already sitting in your stack, doing a third job it was always capable of doing.
 
-It ships three small, composable primitives. You don't adopt a platform — you `npm install` a function and call it where you need it:
+It ships three small, composable primitives — and, new in `0.1.5`, a durable
+workflow runner that chains them into multi-step operations that survive a
+crash. You don't adopt a platform — you `npm install` a function and call it
+where you need it:
 
 | Primitive | One-liner |
 |---|---|
 | 🔁 `once()` | Retries never duplicate side-effects. Exactly-once, guaranteed. |
 | 📤 `Outbox` | Your write and your event commit — or roll back — together. Always. |
 | 🔐 Webhooks | Signed, retried, dead-lettered HTTP delivery you can actually trust. |
+| 🧩 `runWorkflow()` | Multi-step operations that resume after a crash, with optional saga rollback. |
 
 ```bash
 npm install @rahulchoudhary05/durabolt
@@ -206,6 +216,60 @@ flowchart LR
 ```
 
 A retried request never double-charges (`once()`), the charge and the "notify everyone" event can never drift apart (`Outbox`), and the outbound notification to your customer is durable and provably sent (`Webhooks`). Three failure modes, three primitives, one small amount of code.
+
+---
+
+## Durable workflows — new in 0.1.5
+
+`once()` makes a *single* side-effect exactly-once. Real operations are rarely a single step, though — a checkout *creates an order, charges a card, reserves stock, and emails a receipt*. If your process dies after the charge but before the receipt, what happens next?
+
+`runWorkflow()` answers that. It chains steps into **one durable unit**: every step runs at most once, its result is persisted, and if the process crashes half-way, **re-running with the same `runId` resumes from the exact step that hadn't finished** — completed steps replay their stored results instead of re-executing. This is "durable execution" (the idea behind Temporal and Restate) delivered as a plain function call, with **no extra infrastructure and no new database tables** — it's built entirely on top of `once()`, so it runs on every store (in-memory, Postgres, or your own).
+
+```ts
+import { runWorkflow } from "@rahulchoudhary05/durabolt";
+
+const orderId = await runWorkflow(store, `checkout:${requestId}`, async (wf) => {
+  const order  = await wf.step("create-order", () => db.createOrder(cart));
+  const charge = await wf.step("charge",       () => stripe.charge(order.total));
+  await wf.step("reserve-stock", () => inventory.reserve(order.items));
+  await wf.step("send-receipt",  () => email.sendReceipt(order, charge));
+  return order.id;
+});
+```
+
+If the worker is killed right after `charge` succeeds, the next run of the same `checkout:<requestId>` **does not charge again** — it replays the stored `create-order` and `charge` results and continues at `reserve-stock`. The card is charged exactly once no matter how many times the workflow is retried.
+
+### Sagas — automatic rollback with `onError: "compensate"`
+
+Some steps can't just be "resumed" — if you've reserved a seat and taken a payment but ticketing fails, you need to *undo* the earlier work. Give a step a `compensate` handler and run the workflow in saga mode: on failure, durabolt runs the compensations of the completed steps **in reverse order**, each exactly-once.
+
+```ts
+await runWorkflow(store, `booking:${requestId}`, async (wf) => {
+  const seat = await wf.step("hold-seat", () => seats.hold(flight), {
+    compensate: (s) => seats.release(s.id),
+  });
+  const charge = await wf.step("charge", () => stripe.charge(price), {
+    compensate: (c) => stripe.refund(c.id),
+  });
+  await wf.step("issue-ticket", () => tickets.issue(seat, charge)); // if this throws…
+}, { onError: "compensate" });
+// …durabolt refunds the charge, then releases the seat — automatically.
+```
+
+### The two failure strategies
+
+| `onError` | On failure it… | Use it when |
+|---|---|---|
+| `"resume"` *(default)* | keeps completed steps and rethrows, so a re-run **continues from the failed step** | the operation is safe to finish later (retryable delivery, provisioning, ETL) |
+| `"compensate"` | runs each completed step's `compensate` **in reverse**, then rethrows | partial work must be **undone** if the whole thing can't complete (bookings, payments, multi-service transactions) |
+
+### Good to know
+
+- **Step names must be unique within a run** and should be stable — the name is how a step's result is found on replay. Renaming a step means it will run again.
+- **Step results must be JSON-serialisable** (they're persisted by the store), just like `once()`.
+- **Results are kept forever by default** (`ttlMs: null`) — a step is durable execution state, not a short-lived cache. Pass `ttlMs` per step or per run to age them out.
+- **A compensated run is terminal.** After a saga rolls back, start a *new* `runId` to try the business operation again — this avoids ever double-compensating.
+- When a compensation itself throws, `runWorkflow` rejects with a **`WorkflowError`** whose `cause` is the original failure and whose `compensationErrors` lists exactly which rollbacks failed, so you can alert on a possibly-inconsistent state.
 
 ---
 
@@ -613,13 +677,30 @@ openssl rand -hex 32
 
 Treat the output exactly like a password — anyone who has it can forge webhooks that look like they came from you.
 
+### Supply-chain safety
+
+durabolt is built to be easy to audit and safe to install:
+
+| Guarantee | Detail |
+|---|---|
+| **Zero runtime dependencies** | The core installs nothing transitive. `pg`, `express`, and `vitest` are *optional peer dependencies* — you pull in only the ones you actually use. |
+| **No install scripts** | There is no `preinstall`/`install`/`postinstall`/`prepare` hook. `npm install` never executes durabolt code on your machine. |
+| **Minimal published surface** | The tarball ships only `dist/` (unminified JS + `.d.ts`), `README`, `LICENSE`, and `CHANGELOG` — no tests, no source maps, no tooling, no binaries. |
+| **No eval, no shell, no filesystem** | Runtime code uses only Node's `crypto` and the global `fetch`. It never calls `eval`/`new Function`, never spawns a shell, and never touches the filesystem. |
+| **No ambient environment reads** | durabolt reads no environment variables on its own — *you* pass connection strings and secrets in explicitly. |
+| **Published with provenance** | Releases are published from CI with [npm provenance](https://docs.npmjs.com/generating-provenance-statements) attestation, so you can verify the tarball was built from this repo's tagged source. |
+
+> **A note on security scanners.** Automated supply-chain scanners often report generic, ecosystem-wide heuristics ("network access", "new author", "unmaintained dependency") that describe the *category* of a package or its wider dependency graph, not a defect. durabolt's own shipped code contains no `eval`, no shell access, and no install scripts — "network access" simply reflects that webhook delivery makes outbound HTTPS requests, which is the feature you install it for.
+
+The only outbound network activity durabolt performs is the webhook HTTP `POST` you explicitly enqueue via `sendWebhook`/`deliverWebhook`. Nothing else phones home.
+
 ---
 
 ## API surface
 
 | Import | Exports |
 |---|---|
-| `@rahulchoudhary05/durabolt` | `once`, `Outbox`, `generateSecret`, `sendWebhook`, `verify`, `sign`, `buildSignatureHeader`, `parseSignatureHeader`, `deliverWebhook`, `MemoryStore`, `backoff`, `sleep`, errors, types |
+| `@rahulchoudhary05/durabolt` | `once`, `Outbox`, `runWorkflow`, `generateSecret`, `sendWebhook`, `verify`, `sign`, `buildSignatureHeader`, `parseSignatureHeader`, `deliverWebhook`, `MemoryStore`, `backoff`, `sleep`, `generateId`, `VERSION`, errors (incl. `WorkflowError`), types |
 | `@rahulchoudhary05/durabolt/postgres` | `PostgresStore` |
 | `@rahulchoudhary05/durabolt/express` | `idempotency`, `verifyWebhook` |
 | `@rahulchoudhary05/durabolt/conformance` | `conformanceSuite` |
@@ -635,6 +716,8 @@ Bring your own database by implementing the `Store` interface (`src/types.ts`) a
 | Infrastructure | Your existing DB | Separate server cluster | Postgres | SaaS (data leaves infra) |
 | Exactly-once idempotency | ✅ Built-in | ✅ Built-in | ❌ Must hand-roll | ❌ Not provided |
 | Transactional outbox | ✅ Atomic | ✅ Via workflow | ❌ Separate enqueue | ❌ Via webhook only |
+| Durable workflows (resume-on-crash) | ✅ `runWorkflow` | ✅ Core feature | ❌ Not provided | ⚠️ Step functions (SaaS) |
+| Saga / compensation | ✅ `onError: "compensate"` | ✅ Built-in | ❌ Must hand-roll | ⚠️ Limited |
 | Signed webhooks | ✅ Built-in | ❌ Not provided | ❌ Not provided | ✅ Via their platform |
 | Multi-worker safety | ✅ `FOR UPDATE SKIP LOCKED` | ✅ SDK-managed | ✅ Depends on impl | ✅ SaaS-managed |
 | Store conformance kit | ✅ Exported suite | N/A (proprietary) | ❌ | ❌ |

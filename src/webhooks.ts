@@ -6,6 +6,12 @@ import type { NewOutboxMessage, OutboxMessage, Store } from "./types.js";
 export const SIGNATURE_HEADER = "Durabolt-Signature";
 
 /**
+ * Library version, sent as the `user-agent` on outbound webhook deliveries so
+ * receivers can identify the sender. Kept in sync with package.json at release.
+ */
+export const VERSION = "0.1.5";
+
+/**
  * Generate a cryptographically secure random hex string suitable as a
  * WEBHOOK_SECRET. Uses 32 bytes (256 bits) of entropy from `crypto.randomBytes`.
  *
@@ -184,7 +190,7 @@ export async function deliverWebhook(
 
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    "user-agent": "durabolt/0.1",
+    "user-agent": `durabolt/${VERSION}`,
     "durabolt-id": message.id,
     "durabolt-topic": message.topic,
     "durabolt-timestamp": String(timestampSec),

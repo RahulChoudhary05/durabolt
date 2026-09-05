@@ -1,6 +1,6 @@
 {
   "name": "@rahulchoudhary05/durabolt",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Durable side-effects for Node.js: exactly-once idempotency, a transactional outbox, and reliable signed webhooks — on the database you already have. No extra server, no SaaS.",
   "keywords": [
     "idempotency",
@@ -86,6 +86,10 @@
   "engines": {
     "node": ">=18"
   },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "sideEffects": false,
   "scripts": {
     "build": "tsup",
@@ -98,9 +102,10 @@
     "prepublishOnly": "npm run clean && npm run build && npm run test",
     "example:express": "tsx examples/express-payments.ts",
     "example:production": "tsx examples/stripe-production-flow.ts",
+    "example:workflow": "tsx examples/workflow-checkout.ts",
     "benchmark": "tsx benchmark/benchmark.ts",
     "test:chaos": "vitest run --config vitest.chaos.config.ts",
-    "test:chaos:install": "DOTENV_CONFIG_PATH=.env.chaos node -e \"const{c}=require('pg');const p=new c(process.env.DATABASE_URL||'postgres://postgres:postgres@localhost:5432/postgres');p.query(require('fs').readFileSync('chaos/setup.sql','utf8')).then(()=>{console.log('done');process.exit()}).catch(e=>{console.error(e);process.exit(1)})\""
+    "test:chaos:install": "node chaos/install.mjs"
   },
   "devDependencies": {
     "@types/express": "^4.17.21",

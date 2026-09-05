@@ -17,6 +17,9 @@ export type { OnceOptions } from "./idempotency.js";
 export { Outbox } from "./outbox.js";
 export type { OutboxHandler, OutboxOptions, ProcessResult } from "./outbox.js";
 
+export { runWorkflow } from "./workflow.js";
+export type { Workflow, StepOptions, RunWorkflowOptions } from "./workflow.js";
+
 export {
   generateSecret,
   sendWebhook,
@@ -26,6 +29,7 @@ export {
   parseSignatureHeader,
   verify,
   SIGNATURE_HEADER,
+  VERSION,
 } from "./webhooks.js";
 export type {
   SendWebhookInput,
@@ -44,6 +48,7 @@ export {
   SignatureVerificationError,
   NoHandlerError,
   DeliveryError,
+  WorkflowError,
 } from "./errors.js";
 
 export { generateId } from "./util.js";

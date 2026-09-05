@@ -9,7 +9,13 @@ export default defineConfig({
   },
   format: ["esm", "cjs"],
   dts: true,
-  sourcemap: true,
+  // Source maps are intentionally NOT shipped. They embed the full original
+  // TypeScript source (including JSDoc that mentions `process.env`, example
+  // URLs, etc.) plus high-entropy base64 mappings — all of which inflate the
+  // tarball and trip supply-chain scanners for no consumer benefit, since the
+  // emitted .js is already unminified and paired with .d.ts. Flip to `true`
+  // locally if you need to step into library internals while debugging.
+  sourcemap: false,
   clean: true,
   treeshake: true,
   splitting: false,
