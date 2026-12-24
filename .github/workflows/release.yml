@@ -1,12 +1,13 @@
 name: Release
 
-# Publishes @rahulchoudhary05/durabolt to npm when you push a version tag, e.g. v0.1.0
+# Publishes @rahulchoudhary05/durabolt to npm when you push a version tag, e.g. v0.1.6
 #
-# One-time setup:
-#   1. Create an npm automation token: https://www.npmjs.com/settings/rahulchoudhary21/tokens
-#   2. Add it to the repo as a secret named NPM_TOKEN
-#      (Settings -> Secrets and variables -> Actions -> New repository secret)
-#   3. Publish by tagging:  npm version patch && git push --follow-tags
+# Uses npm trusted publishing: no token to store, leak or renew. One-time setup on
+# npmjs.com -> the package -> Settings -> Trusted Publisher -> GitHub Actions:
+#   Organization or user: RahulChoudhary05
+#   Repository:           durabolt
+#   Workflow filename:    release.yml
+#   Allowed actions:      npm publish
 
 on:
   push:
@@ -18,15 +19,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # enables npm provenance
+      id-token: write # lets npm verify this workflow, and adds provenance
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 22
+          node-version: 24 # trusted publishing needs npm 11.5.1+
           registry-url: "https://registry.npmjs.org"
-          cache: npm
+          package-manager-cache: false
 
       - run: npm ci
       - run: npm run typecheck
@@ -35,6 +36,4 @@ jobs:
       - run: npm run test:dist
 
       - name: Publish to npm
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
