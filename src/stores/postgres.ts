@@ -5,14 +5,21 @@ import type {
   IdempotencyRecord,
   NewOutboxMessage,
   OutboxCounts,
+  OutboxListOptions,
   OutboxMessage,
   OutboxStatus,
   PurgeResult,
+  SqlExecutor,
   SqlTx,
   Store,
   Tx,
 } from "../types.js";
-import { generateId, now as defaultNow } from "../util.js";
+import { generateId, now as defaultNow, PENDING_PURGE_GRACE_MS } from "../util.js";
+
+/** Advisory-lock key serialising concurrent `migrate()` calls ("durabolt"). */
+const MIGRATE_LOCK = "7238539283654241396";
+const NOTIFY_CHANNEL = "durabolt_outbox";
+const RECONNECT_MS = 5_000;
 
 /** Options for {@link PostgresStore}. */
 export interface PostgresStoreOptions {
@@ -22,6 +29,20 @@ export interface PostgresStoreOptions {
   connectionString?: string;
   /** Any additional `pg` PoolConfig, merged with `connectionString`. */
   poolConfig?: PoolConfig;
+  /**
+   * Wake outbox workers through Postgres `LISTEN/NOTIFY` as soon as a message
+   * commits, instead of on their next poll. Enable it on both the enqueuing and
+   * the worker processes. Each running worker then holds one dedicated pool
+   * connection. Needs a session-level connection: it does not work through
+   * PgBouncer in transaction-pooling mode (workers simply keep polling).
+   * Default false.
+   */
+  notify?: boolean;
+  /**
+   * Called when an idle pooled connection fails (e.g. the database restarted).
+   * The pool replaces it automatically. Only applies to a store-owned pool.
+   */
+  onPoolError?: (error: Error) => void;
   /** Injectable clock (for tests). */
   clock?: () => number;
 }
@@ -48,9 +69,11 @@ export class PostgresStore implements Store {
   private readonly pool: Pool;
   private readonly ownsPool: boolean;
   private readonly clock: () => number;
+  private readonly notifyEnabled: boolean;
 
   constructor(options: PostgresStoreOptions = {}) {
     this.clock = options.clock ?? defaultNow;
+    this.notifyEnabled = options.notify ?? false;
     if (options.pool) {
       this.pool = options.pool;
       this.ownsPool = false;
@@ -61,11 +84,17 @@ export class PostgresStore implements Store {
         ...options.poolConfig,
       });
       this.ownsPool = true;
+      // Without a listener, node would turn a dropped idle connection into an
+      // uncaught 'error' event and take the whole process down.
+      this.pool.on("error", (error) => options.onPoolError?.(error));
     }
   }
 
   async migrate(): Promise<void> {
+    // A multi-statement query is one implicit transaction, so the lock is held
+    // until every object exists. Concurrent `IF NOT EXISTS` DDL is not safe alone.
     await this.pool.query(`
+      SELECT pg_advisory_xact_lock(${MIGRATE_LOCK});
       CREATE TABLE IF NOT EXISTS durabolt_idempotency (
         key         TEXT PRIMARY KEY,
         status      TEXT NOT NULL,
@@ -108,68 +137,74 @@ export class PostgresStore implements Store {
     ttlMs: number | null,
     staleAfterMs?: number,
   ): Promise<IdempotencyBeginResult> {
-    const ts = this.clock();
-    const expiresAt = ttlMs === null ? null : ts + ttlMs;
-    const staleBefore = staleAfterMs === undefined ? null : ts - staleAfterMs;
+    // One round trip: reserve the key, or return the live record that blocks it.
+    // `live` runs first so replaying a completed key never takes a row lock.
+    const reclaimable = (t: string) => `(
+        (${t}.status = 'pending' AND $4::bigint IS NOT NULL AND ${t}.updated_at <= $4::bigint)
+        OR ((${t}.status <> 'pending' OR $4::bigint IS NULL)
+            AND ${t}.expires_at IS NOT NULL AND ${t}.expires_at <= $2::bigint)
+      )`;
+    const sql = `
+      WITH live AS (
+        SELECT status, response FROM durabolt_idempotency k
+        WHERE key = $1 AND NOT ${reclaimable("k")}
+      ), reserved AS (
+        INSERT INTO durabolt_idempotency AS k
+          (key, status, response, created_at, updated_at, expires_at)
+        SELECT $1, 'pending', NULL, $2::bigint, $2::bigint, $2::bigint + $3::bigint
+        WHERE NOT EXISTS (SELECT 1 FROM live)
+        ON CONFLICT (key) DO UPDATE SET
+          status = 'pending', response = NULL,
+          created_at = GREATEST(EXCLUDED.created_at, k.created_at + 1),
+          updated_at = EXCLUDED.updated_at,
+          expires_at = GREATEST(EXCLUDED.created_at, k.created_at + 1) + $3::bigint
+        WHERE ${reclaimable("k")}
+        RETURNING created_at
+      )
+      SELECT 'new' AS status, NULL::jsonb AS response, created_at FROM reserved
+      UNION ALL
+      SELECT status, response, NULL::bigint FROM live`;
 
-    // Drop a reservation that is safe to reclaim: either the result has expired,
-    // or it is a `pending` reservation whose holder went silent past the stale
-    // window (crash recovery — otherwise the key would block until the TTL).
-    await this.pool.query(
-      `DELETE FROM durabolt_idempotency
-       WHERE key = $1
-         AND (
-           (expires_at IS NOT NULL AND expires_at <= $2)
-           OR ($3::bigint IS NOT NULL AND status = 'pending' AND updated_at <= $3::bigint)
-         )`,
-      [key, ts, staleBefore],
-    );
-
-    const inserted = await this.pool.query(
-      `INSERT INTO durabolt_idempotency (key, status, response, created_at, updated_at, expires_at)
-       VALUES ($1, 'pending', NULL, $2, $2, $3)
-       ON CONFLICT (key) DO NOTHING
-       RETURNING key`,
-      [key, ts, expiresAt],
-    );
-    if (inserted.rowCount && inserted.rowCount > 0) {
-      return { status: "new" };
+    for (;;) {
+      const ts = this.clock();
+      const staleBefore = staleAfterMs === undefined ? null : ts - staleAfterMs;
+      const result = await this.pool.query(sql, [key, ts, ttlMs, staleBefore]);
+      const row = result.rows[0] as Row | undefined;
+      // No row: a concurrent caller committed after our snapshot. Look again.
+      if (!row) continue;
+      if (row["status"] === "new") return { status: "new", token: Number(row["created_at"]) };
+      if (row["status"] === "completed") {
+        return { status: "completed", response: row["response"] };
+      }
+      return { status: "pending" };
     }
-
-    const existing = await this.pool.query(
-      `SELECT status, response FROM durabolt_idempotency WHERE key = $1`,
-      [key],
-    );
-    const row = existing.rows[0] as Row | undefined;
-    if (!row) {
-      // Lost a race with a concurrent expiry/delete — retry the reservation.
-      return this.idempotencyBegin(key, ttlMs, staleAfterMs);
-    }
-    if (row["status"] === "completed") {
-      return { status: "completed", response: row["response"] };
-    }
-    return { status: "pending" };
   }
 
-  async idempotencyComplete(key: string, response: unknown): Promise<void> {
-    const ts = this.clock();
+  async idempotencyComplete(key: string, response: unknown, token?: number): Promise<void> {
     const json = response === undefined ? null : JSON.stringify(response);
+    // The TTL is how long the *result* is valid, so it counts from completion.
     await this.pool.query(
       `UPDATE durabolt_idempotency
-       SET status = 'completed', response = $2::jsonb, updated_at = $3
-       WHERE key = $1`,
-      [key, json, ts],
+       SET status = 'completed', response = $2::jsonb, updated_at = $3::bigint,
+           expires_at = expires_at + ($3::bigint - created_at)
+       WHERE key = $1 AND ($4::bigint IS NULL OR created_at = $4::bigint)`,
+      [key, json, this.clock(), token ?? null],
     );
   }
 
-  async idempotencyFail(key: string): Promise<void> {
-    await this.pool.query(`DELETE FROM durabolt_idempotency WHERE key = $1`, [key]);
+  async idempotencyFail(key: string, token?: number): Promise<void> {
+    await this.pool.query(
+      `DELETE FROM durabolt_idempotency
+       WHERE key = $1 AND ($2::bigint IS NULL OR created_at = $2::bigint)`,
+      [key, token ?? null],
+    );
   }
 
-  async idempotencyHeartbeat(key: string): Promise<void> {
+  async idempotencyHeartbeat(key: string, token?: number): Promise<void> {
     await this.pool.query(
-      `UPDATE durabolt_idempotency SET updated_at = $2 WHERE key = $1 AND status = 'pending'`,
-      [key, this.clock()],
+      `UPDATE durabolt_idempotency SET updated_at = $2
+       WHERE key = $1 AND status = 'pending' AND ($3::bigint IS NULL OR created_at = $3::bigint)`,
+      [key, this.clock(), token ?? null],
     );
   }
 
@@ -178,7 +213,7 @@ export class PostgresStore implements Store {
     const result = await this.pool.query(
       `SELECT key, status, response, created_at, updated_at, expires_at
        FROM durabolt_idempotency
-       WHERE key = $1 AND (expires_at IS NULL OR expires_at > $2)`,
+       WHERE key = $1 AND (status = 'pending' OR expires_at IS NULL OR expires_at > $2)`,
       [key, ts],
     );
     const row = result.rows[0] as Row | undefined;
@@ -195,8 +230,9 @@ export class PostgresStore implements Store {
 
   // ---- outbox ----
 
-  async transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+  async transaction<T>(fn: (tx: SqlTx) => Promise<T>): Promise<T> {
     const client: PoolClient = await this.pool.connect();
+    let broken: Error | undefined;
     try {
       await client.query("BEGIN");
       const tx: SqlTx = {
@@ -210,16 +246,17 @@ export class PostgresStore implements Store {
     } catch (error) {
       try {
         await client.query("ROLLBACK");
-      } catch {
-        /* ignore rollback errors */
+      } catch (rollbackError) {
+        // Unknown transaction state: destroy the connection, never reuse it.
+        broken = rollbackError as Error;
       }
       throw error;
     } finally {
-      client.release();
+      client.release(broken);
     }
   }
 
-  async outboxEnqueue(message: NewOutboxMessage, tx?: Tx): Promise<OutboxMessage> {
+  async outboxEnqueue(message: NewOutboxMessage, tx?: Tx | SqlExecutor): Promise<OutboxMessage> {
     const ts = this.clock();
     const id = message.id ?? generateId();
     const params = [
@@ -239,34 +276,45 @@ export class PostgresStore implements Store {
        ON CONFLICT (id) DO NOTHING
        RETURNING *`;
 
-    const runner = (tx as SqlTx | undefined)?.query
-      ? (tx as SqlTx).query.bind(tx)
-      : (text: string, p?: unknown[]) => this.pool.query(text, p as unknown[]).then((r) => ({ rows: r.rows }));
+    const db: SqlExecutor = (tx as SqlExecutor | undefined)?.query ? (tx as SqlExecutor) : this.pool;
 
-    const result = await runner(sql, params);
-    const row = result.rows[0] as Row | undefined;
-    if (row) return mapOutboxRow(row);
+    const inserted = await db.query(sql, params);
+    const row = inserted.rows[0] as Row | undefined;
+    if (row) {
+      // Transactional: Postgres delivers it only if and when `db` commits.
+      if (this.notifyEnabled) await db.query(`SELECT pg_notify($1, '')`, [NOTIFY_CHANNEL]);
+      return mapOutboxRow(row);
+    }
 
-    // Duplicate id: return the message that already exists.
-    const existing = await this.pool.query(`SELECT * FROM durabolt_outbox WHERE id = $1`, [id]);
+    // Duplicate id: return the message that already exists. Read through the same
+    // handle, because it may have been enqueued earlier in this very transaction.
+    const existing = await db.query(`SELECT * FROM durabolt_outbox WHERE id = $1`, [id]);
     return mapOutboxRow(existing.rows[0] as Row);
   }
 
   async outboxClaim(limit: number, now: number, leaseMs: number): Promise<OutboxMessage[]> {
     const result = await this.pool.query(
-      `UPDATE durabolt_outbox
-       SET available_at = $1, updated_at = $2
-       WHERE id IN (
-         SELECT id FROM durabolt_outbox
+      `WITH due AS MATERIALIZED (
+         SELECT id, available_at AS due_at FROM durabolt_outbox
          WHERE status = 'pending' AND available_at <= $2
          ORDER BY available_at
-         FOR UPDATE SKIP LOCKED
          LIMIT $3
+         FOR UPDATE SKIP LOCKED
        )
-       RETURNING *`,
+       UPDATE durabolt_outbox o
+       SET available_at = $1, updated_at = $2
+       FROM due WHERE o.id = due.id
+       RETURNING o.*, due.due_at`,
       [now + leaseMs, now, limit],
     );
-    return result.rows.map((r) => mapOutboxRow(r as Row));
+    // UPDATE ... RETURNING has no defined order: restore oldest-due-first.
+    return (result.rows as Row[])
+      .sort(
+        (a, b) =>
+          Number(a["due_at"]) - Number(b["due_at"]) ||
+          Number(a["created_at"]) - Number(b["created_at"]),
+      )
+      .map(mapOutboxRow);
   }
 
   async outboxMarkDelivered(id: string): Promise<void> {
@@ -281,21 +329,22 @@ export class PostgresStore implements Store {
     attempts: number,
     availableAt: number,
     error: string,
+    lease?: number,
   ): Promise<void> {
     await this.pool.query(
       `UPDATE durabolt_outbox
-       SET attempts = $2, available_at = $3, last_error = $4, status = 'pending', updated_at = $5
-       WHERE id = $1`,
-      [id, attempts, availableAt, error, this.clock()],
+       SET attempts = $2, available_at = $3, last_error = $4, updated_at = $5
+       WHERE id = $1 AND status = 'pending' AND ($6::bigint IS NULL OR available_at = $6::bigint)`,
+      [id, attempts, availableAt, error, this.clock(), lease ?? null],
     );
   }
 
-  async outboxMarkDead(id: string, attempts: number, error: string): Promise<void> {
+  async outboxMarkDead(id: string, attempts: number, error: string, lease?: number): Promise<void> {
     await this.pool.query(
       `UPDATE durabolt_outbox
        SET status = 'dead', attempts = $2, last_error = $3, updated_at = $4
-       WHERE id = $1`,
-      [id, attempts, error, this.clock()],
+       WHERE id = $1 AND status = 'pending' AND ($5::bigint IS NULL OR available_at = $5::bigint)`,
+      [id, attempts, error, this.clock(), lease ?? null],
     );
   }
 
@@ -315,6 +364,75 @@ export class PostgresStore implements Store {
       if (status in counts) counts[status] = Number(row["count"]);
     }
     return counts;
+  }
+
+  async outboxList(options: OutboxListOptions = {}): Promise<OutboxMessage[]> {
+    const result = await this.pool.query(
+      `SELECT * FROM durabolt_outbox
+       WHERE $1::text IS NULL OR status = $1::text
+       ORDER BY updated_at DESC LIMIT $2`,
+      [options.status ?? null, options.limit ?? 100],
+    );
+    return (result.rows as Row[]).map(mapOutboxRow);
+  }
+
+  async outboxRedrive(ids?: string[]): Promise<number> {
+    const result = await this.pool.query(
+      `UPDATE durabolt_outbox
+       SET status = 'pending', attempts = 0, available_at = $1, updated_at = $1
+       WHERE status = 'dead' AND ($2::text[] IS NULL OR id = ANY($2::text[]))`,
+      [this.clock(), ids ?? null],
+    );
+    const count = result.rowCount ?? 0;
+    if (count > 0 && this.notifyEnabled) {
+      await this.pool.query(`SELECT pg_notify($1, '')`, [NOTIFY_CHANNEL]);
+    }
+    return count;
+  }
+
+  async outboxSubscribe(onReady: () => void): Promise<(() => Promise<void>) | null> {
+    if (!this.notifyEnabled) return null;
+    let client: PoolClient | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let closed = false;
+
+    const connect = async (): Promise<void> => {
+      const next = await this.pool.connect();
+      const lost = (error?: Error) => {
+        if (client !== next) return;
+        client = null;
+        next.release(error ?? true);
+        retry();
+      };
+      next.on("error", lost);
+      next.on("end", () => lost());
+      next.on("notification", onReady);
+      client = next;
+      try {
+        await next.query(`LISTEN ${NOTIFY_CHANNEL}`);
+      } catch (error) {
+        lost(error as Error);
+        return;
+      }
+      if (closed) return lost();
+      onReady(); // anything enqueued while we were not listening
+    };
+    // Polling continues meanwhile, so a lost listener only costs latency.
+    const retry = () => {
+      if (closed) return;
+      timer = setTimeout(() => void connect().catch(retry), RECONNECT_MS);
+      timer.unref?.();
+    };
+
+    await connect().catch(retry);
+    return async () => {
+      closed = true;
+      clearTimeout(timer);
+      const current = client;
+      client = null;
+      // Destroy rather than return a connection that is still LISTENing.
+      current?.release(true);
+    };
   }
 
   /**
@@ -342,8 +460,10 @@ export class PostgresStore implements Store {
     if (options.expiredIdempotency !== false) {
       const idem = await this.pool.query(
         `DELETE FROM durabolt_idempotency
-         WHERE expires_at IS NOT NULL AND expires_at <= $1`,
-        [ts],
+         WHERE expires_at IS NOT NULL AND expires_at <= $1
+           AND (status = 'completed' OR updated_at <= $2)`,
+        // Leave a recently heart-beaten reservation alone: it is still running.
+        [ts, ts - PENDING_PURGE_GRACE_MS],
       );
       result.idempotencyDeleted = idem.rowCount ?? 0;
     }

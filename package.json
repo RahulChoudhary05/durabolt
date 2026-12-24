@@ -1,7 +1,7 @@
 {
   "name": "@rahulchoudhary05/durabolt",
-  "version": "0.1.5",
-  "description": "Durable side-effects for Node.js: exactly-once idempotency, a transactional outbox, and reliable signed webhooks — on the database you already have. No extra server, no SaaS.",
+  "version": "0.1.6",
+  "description": "Idempotency keys, transactional outbox, signed webhooks and durable workflows for Node.js, on the Postgres you already have. Zero dependencies, no extra server.",
   "keywords": [
     "idempotency",
     "idempotent",
@@ -9,7 +9,6 @@
     "transactional-outbox",
     "outbox",
     "outbox-pattern",
-    "exactly-once",
     "at-least-once",
     "webhooks",
     "webhook",
@@ -38,7 +37,14 @@
     "stripe",
     "payments",
     "double-charge",
-    "no-duplicate"
+    "exactly-once",
+    "standard-webhooks",
+    "durable-execution",
+    "workflow",
+    "nextjs",
+    "hono",
+    "middleware",
+    "background-jobs"
   ],
   "license": "MIT",
   "author": "Rahul Choudhary <rahulchoudhary21>",
@@ -53,29 +59,75 @@
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
+  "types": "./dist/index.d.cts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
     },
     "./postgres": {
-      "types": "./dist/stores/postgres.d.ts",
-      "import": "./dist/stores/postgres.js",
-      "require": "./dist/stores/postgres.cjs"
+      "import": {
+        "types": "./dist/stores/postgres.d.ts",
+        "default": "./dist/stores/postgres.js"
+      },
+      "require": {
+        "types": "./dist/stores/postgres.d.cts",
+        "default": "./dist/stores/postgres.cjs"
+      }
     },
     "./express": {
-      "types": "./dist/adapters/express.d.ts",
-      "import": "./dist/adapters/express.js",
-      "require": "./dist/adapters/express.cjs"
+      "import": {
+        "types": "./dist/adapters/express.d.ts",
+        "default": "./dist/adapters/express.js"
+      },
+      "require": {
+        "types": "./dist/adapters/express.d.cts",
+        "default": "./dist/adapters/express.cjs"
+      }
+    },
+    "./web": {
+      "import": {
+        "types": "./dist/adapters/web.d.ts",
+        "default": "./dist/adapters/web.js"
+      },
+      "require": {
+        "types": "./dist/adapters/web.d.cts",
+        "default": "./dist/adapters/web.cjs"
+      }
     },
     "./conformance": {
-      "types": "./dist/conformance/index.d.ts",
-      "import": "./dist/conformance/index.js",
-      "require": "./dist/conformance/index.cjs"
+      "import": {
+        "types": "./dist/conformance/index.d.ts",
+        "default": "./dist/conformance/index.js"
+      },
+      "require": {
+        "types": "./dist/conformance/index.d.cts",
+        "default": "./dist/conformance/index.cjs"
+      }
     },
     "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "postgres": [
+        "./dist/stores/postgres.d.cts"
+      ],
+      "express": [
+        "./dist/adapters/express.d.cts"
+      ],
+      "web": [
+        "./dist/adapters/web.d.cts"
+      ],
+      "conformance": [
+        "./dist/conformance/index.d.cts"
+      ]
+    }
   },
   "files": [
     "dist",
@@ -97,9 +149,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:dist": "node test/dist-smoke.mjs",
     "lint": "tsc --noEmit",
-    "clean": "rimraf dist",
-    "prepublishOnly": "npm run clean && npm run build && npm run test",
+    "prepublishOnly": "npm run typecheck && npm run build && npm run test && npm run test:dist",
     "example:express": "tsx examples/express-payments.ts",
     "example:production": "tsx examples/stripe-production-flow.ts",
     "example:workflow": "tsx examples/workflow-checkout.ts",
@@ -108,30 +160,21 @@
     "test:chaos:install": "node chaos/install.mjs"
   },
   "devDependencies": {
-    "@types/express": "^4.17.21",
-    "@types/node": "^20.14.9",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.8",
     "@types/pg": "^8.11.6",
-    "express": "^4.19.2",
+    "express": "^5.3.0",
     "pg": "^8.12.0",
-    "rimraf": "^5.0.7",
-    "tsup": "^8.1.0",
-    "tsx": "^4.16.0",
+    "tsup": "^9.0.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.5.3",
-    "vitest": "^1.6.0"
+    "vitest": "^5.1.2"
   },
   "peerDependencies": {
-    "express": "^4.0.0 || ^5.0.0",
-    "pg": "^8.0.0",
-    "vitest": "^1.0.0 || ^2.0.0 || ^3.0.0"
+    "pg": "^8.0.0"
   },
   "peerDependenciesMeta": {
-    "express": {
-      "optional": true
-    },
     "pg": {
-      "optional": true
-    },
-    "vitest": {
       "optional": true
     }
   }

@@ -23,7 +23,16 @@ export interface IdempotencyRecord {
 
 /** Result of atomically reserving an idempotency key. */
 export type IdempotencyBeginResult =
-  | { status: "new" }
+  | {
+      status: "new";
+      /**
+       * Fencing token identifying *this* reservation. Pass it back to
+       * `idempotencyComplete` / `idempotencyFail` / `idempotencyHeartbeat` so a
+       * holder that stalled and lost its reservation cannot touch the new one.
+       * Stores that do not support fencing may omit it.
+       */
+      token?: number;
+    }
   | { status: "pending" }
   | { status: "completed"; response: unknown };
 
@@ -76,7 +85,16 @@ export interface Tx {
 
 /** A transaction handle that can run raw SQL (implemented by SQL stores). */
 export interface SqlTx extends Tx {
-  query(text: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
+  query(text: string, params?: unknown[]): Promise<{ rows: any[] }>;
+}
+
+/**
+ * Anything that can run a parameterised query on an already-open transaction.
+ * A `pg` `Client` / `PoolClient` satisfies this as-is, so you can enqueue inside
+ * a transaction you opened yourself; ORMs need only a one-line wrapper.
+ */
+export interface SqlExecutor {
+  query(text: string, params?: any[]): Promise<{ rows: any[] }>;
 }
 
 /** Aggregate counts, handy for dashboards and tests. */
@@ -119,16 +137,22 @@ export interface Store {
     ttlMs: number | null,
     staleAfterMs?: number,
   ): Promise<IdempotencyBeginResult>;
-  /** Mark `key` completed and persist its response. */
-  idempotencyComplete(key: string, response: unknown): Promise<void>;
-  /** Remove `key` so the operation can be retried after a failure. */
-  idempotencyFail(key: string): Promise<void>;
+  /**
+   * Mark `key` completed and persist its response. The TTL counts from
+   * completion. With a `token`, only the reservation it identifies is updated.
+   */
+  idempotencyComplete(key: string, response: unknown, token?: number): Promise<void>;
+  /**
+   * Remove `key` so the operation can be retried after a failure. With a
+   * `token`, only the reservation it identifies is removed.
+   */
+  idempotencyFail(key: string, token?: number): Promise<void>;
   /**
    * Keep a `pending` reservation alive while its operation is still running, so
    * a long call is not mistaken for a crashed holder and reclaimed. No-op if the
    * key is not currently pending.
    */
-  idempotencyHeartbeat(key: string): Promise<void>;
+  idempotencyHeartbeat(key: string, token?: number): Promise<void>;
   /** Read the raw record (used for polling concurrent duplicates). */
   idempotencyGet(key: string): Promise<IdempotencyRecord | null>;
 
@@ -136,21 +160,54 @@ export interface Store {
   /** Run `fn` inside a database transaction. */
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
   /** Insert a message. Pass `tx` to enqueue atomically with your own writes. */
-  outboxEnqueue(message: NewOutboxMessage, tx?: Tx): Promise<OutboxMessage>;
+  outboxEnqueue(message: NewOutboxMessage, tx?: Tx | SqlExecutor): Promise<OutboxMessage>;
   /**
    * Atomically lease up to `limit` due messages, hiding them from other
    * workers for `leaseMs`. Crash-safe: an unfinished lease expires and the
-   * message becomes claimable again (at-least-once delivery).
+   * message becomes claimable again (at-least-once delivery). The returned
+   * `availableAt` is the lease expiry, and doubles as the lease's identity.
    */
   outboxClaim(limit: number, now: number, leaseMs: number): Promise<OutboxMessage[]>;
   /** Mark a message successfully delivered. */
   outboxMarkDelivered(id: string): Promise<void>;
-  /** Bump attempts and schedule the next retry. */
-  outboxReschedule(id: string, attempts: number, availableAt: number, error: string): Promise<void>;
-  /** Move a message to the dead-letter state after exhausting retries. */
-  outboxMarkDead(id: string, attempts: number, error: string): Promise<void>;
+  /**
+   * Bump attempts and schedule the next retry. Must never revive a message that
+   * is no longer pending; with `lease` (the claimed `availableAt`), it must also
+   * be a no-op if another worker has since claimed the message.
+   */
+  outboxReschedule(
+    id: string,
+    attempts: number,
+    availableAt: number,
+    error: string,
+    lease?: number,
+  ): Promise<void>;
+  /** Move a pending message to the dead-letter state. `lease` as above. */
+  outboxMarkDead(id: string, attempts: number, error: string, lease?: number): Promise<void>;
   /** Read a single message (inspection/tests). */
   outboxGet(id: string): Promise<OutboxMessage | null>;
   /** Aggregate counts by status. */
   outboxCounts(): Promise<OutboxCounts>;
+
+  // ---- optional capabilities (both built-in stores implement these) ----
+  /** List messages, most recently updated first. Powers {@link Outbox.deadLetters}. */
+  outboxList?(options?: OutboxListOptions): Promise<OutboxMessage[]>;
+  /**
+   * Return dead-lettered messages to `pending` with a fresh retry budget, due
+   * immediately. Limited to `ids` when given, otherwise all. Returns the count.
+   */
+  outboxRedrive?(ids?: string[]): Promise<number>;
+  /**
+   * Call `onReady` whenever new messages may be waiting, so workers can react
+   * without waiting for the next poll. Best-effort: polling remains the safety
+   * net. Resolves to an unsubscribe function, or null if notifications are off.
+   */
+  outboxSubscribe?(onReady: () => void): Promise<(() => Promise<void>) | null>;
+}
+
+/** Filter for {@link Store.outboxList}. */
+export interface OutboxListOptions {
+  status?: OutboxStatus;
+  /** Max rows to return. Default 100. */
+  limit?: number;
 }

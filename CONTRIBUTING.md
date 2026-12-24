@@ -40,6 +40,19 @@ npm run build
 npm test
 ```
 
+The tooling needs Node.js 22.12+ (the published package supports 18+).
+
+Postgres tests are skipped unless `TEST_DATABASE_URL` points at a **throwaway**
+database:
+
+```bash
+TEST_DATABASE_URL=postgres://... npm test
+npm run test:dist                                          # checks the built package
+DATABASE_URL=postgres://... npm run test:chaos:install     # once
+DATABASE_URL=postgres://... npm run test:chaos
+TEST_DATABASE_URL=postgres://... node benchmark/postgres.mjs
+```
+
 ## Running the demo
 
 ```bash
@@ -54,12 +67,15 @@ src/
 ├── types.ts          # Store interface
 ├── idempotency.ts    # once() implementation
 ├── outbox.ts         # Outbox class
+├── workflow.ts       # Workflows and sagas
+├── http.ts           # Shared by the HTTP adapters
 ├── webhooks.ts       # Sign, verify, deliver
 ├── retry.ts          # Backoff + sleep
 ├── errors.ts         # Error classes
 ├── util.ts           # Helpers
 ├── stores/           # MemoryStore, PostgresStore
-└── adapters/         # Express middleware
+├── conformance/      # Store conformance suite
+└── adapters/         # express.ts, web.ts (Request/Response)
 ```
 
 ## Before submitting

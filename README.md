@@ -1,6 +1,7 @@
 # durabolt
 
 [![npm version](https://img.shields.io/npm/v/@rahulchoudhary05/durabolt.svg)](https://www.npmjs.com/package/@rahulchoudhary05/durabolt)
+[![CI](https://github.com/RahulChoudhary05/durabolt/actions/workflows/ci.yml/badge.svg)](https://github.com/RahulChoudhary05/durabolt/actions/workflows/ci.yml)
 [![npm provenance](https://img.shields.io/badge/npm-provenance-blue)](https://docs.npmjs.com/generating-provenance-statements)
 [![runtime dependencies](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen)](https://www.npmjs.com/package/@rahulchoudhary05/durabolt?activeTab=dependencies)
 [![types](https://img.shields.io/badge/types-included-blue)](https://www.npmjs.com/package/@rahulchoudhary05/durabolt)
@@ -8,240 +9,345 @@
 
 **Your database already runs 24/7. Let it run your side-effects too.**
 
-durabolt is a zero-dependency Node.js library that makes risky backend operations — charges, emails, third-party API calls, webhooks — safe, correct, and self-healing, using nothing but the database you're already running.
+durabolt stops double charges, lost events and dropped webhooks in Node.js, using the Postgres you already have. No broker, no extra server, no SaaS, zero dependencies. You don't adopt a platform; you `npm install` a function and call it where you need it.
 
-No broker. No workflow cluster. No SaaS you have to trust with your event stream. Just Postgres (or an in-memory store while you're building) — the boring, battle-tested piece of infrastructure that's already sitting in your stack, doing a third job it was always capable of doing.
-
-It ships three small, composable primitives — and, new in `0.1.5`, a durable
-workflow runner that chains them into multi-step operations that survive a
-crash. You don't adopt a platform — you `npm install` a function and call it
-where you need it:
-
-| Primitive | One-liner |
+| | What it does |
 |---|---|
-| 🔁 `once()` | Retries never duplicate side-effects. Exactly-once, guaranteed. |
-| 📤 `Outbox` | Your write and your event commit — or roll back — together. Always. |
-| 🔐 Webhooks | Signed, retried, dead-lettered HTTP delivery you can actually trust. |
-| 🧩 `runWorkflow()` | Multi-step operations that resume after a crash, with optional saga rollback. |
+| 🔁 [`idempotency()` / `once()`](#1--idempotency-never-do-it-twice) | A retried request returns the first result instead of repeating the work |
+| 📤 [`Outbox`](#2--transactional-outbox-never-lose-an-event) | Your data and its event commit, or roll back, together |
+| 🔐 [Webhooks](#3--webhooks-that-arrive) | Signed, retried, replayable delivery, compatible with Standard Webhooks |
+| 🧩 [`runWorkflow()`](#4--durable-workflows-and-sagas) | Multi-step operations that resume after a crash, or undo themselves |
 
 ```bash
-npm install @rahulchoudhary05/durabolt
-# production store (peer dependency):
-npm install pg
+npm install @rahulchoudhary05/durabolt pg
 ```
 
-Requires Node.js 18+ (uses the global `fetch` and Web Crypto-grade primitives).
+`pg` is only needed for the Postgres store. Node.js 18+. ESM, CommonJS and TypeScript.
+
+**Contents:** [60-second start](#60-second-start) · [Three bugs it kills](#the-three-bugs-it-kills) · [Guides](#guides) · [Production](#running-in-production) · [How it works](#how-it-works) · [Performance](#performance) · [Security](#security) · [Comparison](#how-it-compares) · [FAQ](#faq) · [API](#api-reference)
 
 ---
 
-## The idea behind it
+## 60-second start
 
-Distributed systems textbooks call this "exactly-once delivery," "the transactional outbox pattern," and "reliable webhook delivery" — three separate research topics with three separate chapters. In practice, they're the same problem wearing different clothes: **an operation and its side-effect need to behave as one atomic thing, even though a network, a process, or a downstream server can die in the middle.**
+Make an endpoint safe to retry:
 
-Most teams solve this the hard way — once, badly, under production pressure, the first time a customer gets double-charged. durabolt is that fix, written once, correctly, and packaged so you never have to write it again. It doesn't ask you to change how you think about your architecture. It asks you to wrap the risky part of your code in a function call.
+```ts
+import express from "express";
+import { PostgresStore } from "@rahulchoudhary05/durabolt/postgres";
+import { idempotency } from "@rahulchoudhary05/durabolt/express";
 
-## The three bugs it exists to kill
+const store = new PostgresStore({ connectionString: process.env.DATABASE_URL });
+await store.migrate(); // creates two tables; safe on every boot
 
-Any backend that touches money, messaging, or third-party APIs eventually hits these. Not "might." Eventually.
+const app = express();
+app.use(express.json());
+
+app.post("/charge", idempotency(store), async (req, res) => {
+  const charge = await chargeCard(req.body.amount);
+  res.status(201).json(charge);
+});
+```
+
+Now send the same request twice:
+
+```bash
+curl -i -X POST localhost:3000/charge -H "Idempotency-Key: order-42" \
+     -H "Content-Type: application/json" -d '{"amount": 5000}'
+```
+
+The first request charges the card. The second gets the same response back, marked `Idempotent-Replayed: true`, and the card is not touched.
+
+**No database at hand?** Use `new MemoryStore()` from `@rahulchoudhary05/durabolt` for tests and local development. It has the same behaviour, without the durability.
+
+---
+
+## The three bugs it kills
+
+Any backend that touches money, messages or third-party APIs meets these sooner or later.
 
 ### 1. The retry that charges twice
 
-A client sends a request. The server does the work — successfully. But the response never makes it back: a network blip, a proxy timeout, a phone that lost signal for two seconds. The client did nothing wrong. It retried, exactly as it's supposed to. Except now your payment gateway has processed the same charge twice, and you're the one explaining the refund to an angry customer.
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant S as Server
-    participant P as Payment Gateway
-    C->>S: POST /charge
-    S->>P: charge $50
-    P-->>S: success
-    Note over C,S: response lost in transit — client times out
-    C->>S: POST /charge (retry)
-    S->>P: charge $50 — again
-    P-->>S: success
-    S-->>C: 200 OK
-    Note over P: 🔴 customer charged TWICE
+```text
+Client                     Server                    Payment gateway
+  │── POST /charge ─────────▶│── charge $50 ───────────▶│
+  │                          │◀───────────── success ───│
+  │   ✗ response lost        │                          │
+  │── POST /charge (retry) ─▶│── charge $50 ───────────▶│
+  │◀──────────────── 200 ────│◀───────────── success ───│   🔴 charged TWICE
 ```
 
-**The fix:** `once()` stores the result of the first successful call, keyed by an idempotency key you choose. The retry doesn't re-run the side-effect — it just reads back the stored result and returns it, as if nothing happened twice.
+Nobody did anything wrong: the client retried, exactly as it should.
+**Fix:** `idempotency()` or `once()` remembers the first result, and the retry reads it back.
 
-### 2. The dual-write bug
+### 2. The event that never happened
 
-You save a row. You also need to tell the world about it — send a confirmation email, publish an event, notify another service. Those are two separate operations against two separate systems, and there's a gap of real wall-clock time between them. Your process dies in that gap — an OOM kill, a deploy, a crashed container — and now your database says the order exists, but nobody downstream ever heard about it. Or it happens the other way around: the email goes out, and then the database write fails and rolls back. Either way, **your data and your event stream have quietly drifted apart, and nothing in your system knows it happened.**
-
-```mermaid
-sequenceDiagram
-    participant App
-    participant DB as Database
-    participant Mail as Email Service
-    App->>DB: BEGIN TX
-    App->>DB: INSERT INTO orders
-    App->>Mail: SEND email
-    Note over App: 🔴 process crashes right here
-    Note over DB: order row saved
-    Note over Mail: email NEVER sent — data and events have drifted apart
+```text
+App ── INSERT INTO orders ──▶ Database      ✓ saved
+App ── 🔴 crash, deploy or OOM kill
+App ── send confirmation ──▶ Email          ✗ never sent, and nothing knows it
 ```
 
-**The fix:** `Outbox.emitWithin(tx, ...)` inserts the event as a row **inside the same database transaction** as your write. There is no gap anymore — the order and the event either both commit or both roll back, because they're the same transaction. A background worker then picks up committed events and delivers them, independently, after the fact.
+Two systems, two operations, and a gap in between where your process can die.
+**Fix:** `outbox.emitWithin(tx, …)` writes the event in the *same transaction* as the order. There is no gap. A worker delivers it afterwards.
 
-### 3. The webhook that vanishes
+### 3. The webhook that vanished
 
-You POST an event to a customer's endpoint. Their server happens to be down for four seconds — a deploy, a restart, whatever. Your request fails. Nobody retries it. Nobody logs it anywhere durable. Nobody can replay it later. **The event is just gone**, and the first you'll hear about it is a support ticket asking why their integration silently stopped working three days ago.
-
-```mermaid
-sequenceDiagram
-    participant Sender
-    participant Receiver as Receiver (down)
-    Sender->>Receiver: POST /webhook
-    Note over Receiver: server happens to be down
-    Receiver--xSender: connection error
-    Note over Sender,Receiver: 🔴 event LOST forever — no retry, no replay, no audit trail
+```text
+You ── POST /webhook ──▶ Customer (restarting for 4 seconds)
+    ✗ connection refused                    🔴 no retry, no record, no replay
 ```
 
-**The fix:** `sendWebhook()` doesn't send synchronously and hope. It durably enqueues the delivery as an outbox message first. A worker signs it, sends it, and if it fails, retries with exponential backoff — automatically, without you writing retry logic. Only after `maxAttempts` genuinely-failed deliveries does the message move to a dead-letter state, where you get to inspect and replay it manually. Every attempt is recorded, so "did we actually send this?" is always an answerable question.
-
-## Why this instead of the usual answers
-
-Every team eventually reaches for one of three things to fix the bugs above. Each comes with a real cost.
-
-| | Message broker / workflow engine | SaaS webhook platform | **durabolt** |
-|---|:---:|:---:|:---:|
-| Extra infrastructure to run & operate | Required | N/A | **None — reuses your DB** |
-| Your data leaves your infrastructure | No | Yes | **Never** |
-| Time to a working first integration | Days | Hours | **Minutes** |
-| Core runtime dependencies | Heavy SDK | SDK required | **Zero** |
-| How you adopt it | All-or-nothing platform | Platform lock-in | **One function, incrementally** |
-| What you're trusting | A cluster you now operate | A vendor with your event data | **Postgres — infrastructure you already trust** |
-
-durabolt isn't trying to be a workflow engine or replace Temporal for genuine cross-service saga orchestration with compensating rollbacks — that's a real, different problem. It's solving the much more common case: *"I need this one write and this one side-effect to be atomic, and I need this one HTTP call to actually arrive."*
+You find out from a support ticket three days later.
+**Fix:** `sendWebhook()` stores the delivery first. A worker signs it, sends it and retries with backoff. If it still fails it is kept as a dead letter, with the reason, ready to replay.
 
 ---
 
-## Quick start
+## Guides
 
-### 1 · Exactly-once idempotency
+### 1 · Idempotency: never do it twice
 
-Never double-charge a card, double-send an email, or double-call a third-party API when a client retries.
+#### Express, Connect, `node:http`
 
 ```ts
-import { once, MemoryStore } from "@rahulchoudhary05/durabolt";
-// In production: import { PostgresStore } from "@rahulchoudhary05/durabolt/postgres";
+import { idempotency } from "@rahulchoudhary05/durabolt/express";
 
-const store = new MemoryStore();
-await store.migrate();
+app.post("/charge", idempotency(store), handler);
+```
 
-// `fn` runs at most once per key. Retries return the stored result.
-const charge = await once(store, `charge:${requestId}`, () =>
-  stripe.charges.create({ amount, currency, source }),
+Mount it after your body parser, so that request bodies can be compared.
+
+#### Next.js, Hono, Bun, SvelteKit, Remix
+
+Anything built on the standard `Request` and `Response` uses `withIdempotency`:
+
+```ts
+// Next.js: app/api/charge/route.ts
+import { withIdempotency } from "@rahulchoudhary05/durabolt/web";
+
+export const POST = withIdempotency(store, async (request) => {
+  const { amount } = await request.json();
+  return Response.json(await chargeCard(amount), { status: 201 });
+});
+```
+
+```ts
+// Hono
+app.post("/charge", (c) =>
+  withIdempotency(store, async () => c.json(await chargeCard(), 201))(c.req.raw),
 );
 ```
 
-What actually happens when you call this:
+#### What clients see
 
-1. `once()` tries to atomically **reserve** the key (`INSERT ... ON CONFLICT` in Postgres, a `Map` check in memory). Only one caller can win this race.
-2. The winner executes `fn()`. Everyone else who shows up with the *same* key while it's running doesn't re-execute anything — they **poll the store every 50ms** and share the winner's eventual result.
-3. If `fn()` succeeds, the result is stored and returned to everyone waiting on it.
-4. If `fn()` throws, the key is **released**, not left dangling — so the next honest retry gets a clean shot at actually running the operation.
-5. Stored results expire on a TTL you choose. After that window, the same key is fair game to run again.
+Behaviour follows the IETF [`Idempotency-Key` draft](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/):
 
-### 2 · Transactional outbox — kill the dual-write bug
+| Situation | Result |
+|---|---|
+| Same key again | Original status, exact body and content headers, plus `Idempotent-Replayed: true` |
+| Same key while the first request is running | Waits for it, then replays (`409` if it takes longer than `waitForPendingMs`) |
+| Same key with a **different body** | `422`, instead of a misleading replay |
+| Client disconnects, then retries | The first request keeps the key; the work is not repeated |
+| Handler throws or returns 5xx | Key is released, so a retry runs again |
+| Server crashes mid-request | Key can be taken over after `staleAfterMs` |
 
-> **Note:** `tx.query(...)` runs raw SQL, so this atomic example requires the
-> `PostgresStore` (`import { PostgresStore } from "@rahulchoudhary05/durabolt/postgres"`).
-> `MemoryStore` has no SQL layer — use it for the idempotency and webhook
-> primitives in dev, and switch to Postgres to exercise the transactional outbox.
+> ⚠️ **Multi-user API? Set `scope`.** Keys are namespaced by method and URL. Add the authenticated user, so one client can never receive another client's stored response:
+>
+> ```ts
+> idempotency(store, { scope: (req) => `${req.user.id}:${req.method}:${req.originalUrl}` });
+> ```
+
+<details>
+<summary><b>All HTTP options</b></summary>
+
+| Option | Default | Meaning |
+|---|---|---|
+| `scope` | method + URL | Namespace for keys |
+| `fingerprint` | hash of the body | Function that picks what identifies a request, or `false` to disable the `422` check |
+| `required` | `false` | Answer `400` when the header is missing |
+| `header` | `Idempotency-Key` | Header to read |
+| `ttlMs` | 24 hours | How long responses are replayed; `null` = forever |
+| `waitForPendingMs` | 10 s | How long a concurrent duplicate waits |
+| `staleAfterMs` | 30 s | Silence after which a crashed request's key can be taken over |
+| `onError` | – | Called if a response could not be saved |
+
+Responses are buffered in memory while being recorded, so do not wrap endless streams. `Set-Cookie` is never replayed.
+
+</details>
+
+#### Anywhere else: `once()`
+
+Queue consumers, cron jobs, scripts:
+
+```ts
+import { once } from "@rahulchoudhary05/durabolt";
+
+const charge = await once(store, `charge:${orderId}`, () =>
+  stripe.charges.create({ amount, currency, source }, { idempotencyKey: `charge:${orderId}` }),
+);
+```
+
+1. One caller **reserves** the key atomically. Only one can win.
+2. The winner runs the function. Duplicates wait and share its result.
+3. **Success:** the result is stored, and returned to every later call until the TTL expires.
+4. **Failure:** the key is released and the error rethrown, so the next attempt can run.
+5. **Crash:** the reservation stops being refreshed, and another caller can take over after `staleAfterMs`.
+
+If the function succeeds but the result cannot be saved, the save is retried. If that fails too, you get a `ResultPersistenceError` carrying the result, and the key is *not* released.
+
+> **What "once" can and cannot mean.** If a process dies in the instant between Stripe charging the card and durabolt recording it, no library can know the charge happened, and the operation runs again once the key goes stale. Passing the same key to the provider, as above, closes that last gap.
+
+### 2 · Transactional outbox: never lose an event
 
 ```ts
 import { Outbox } from "@rahulchoudhary05/durabolt";
 
 const outbox = new Outbox(store);
-outbox.on("order.created", async (payload) => {
+
+outbox.on("order.created", async (payload, message) => {
   await sendConfirmationEmail(payload);
 });
-outbox.start(); // background worker; or call outbox.processOnce() from cron/serverless
+outbox.start(); // background worker
 
-// Your write and the event commit or roll back together — atomically.
+// The order and the event commit together, or not at all.
 await store.transaction(async (tx) => {
   await tx.query("INSERT INTO orders (id, total) VALUES ($1, $2)", [id, total]);
-  await outbox.emitWithin(tx, "order.created", { orderId: id, total });
+  await outbox.emitWithin(tx, "order.created", { id, total });
 });
 ```
 
-What actually happens: the event row lands in `durabolt_outbox` **inside the same transaction** as your `orders` insert. Roll back the transaction for any reason and the event was never enqueued in the first place. After commit, the background worker (or your own cron job calling `processOnce()`) picks the event up and delivers it — at-least-once, so make your handler idempotent (it's usually one `once()` call away).
+`tx.query` runs SQL, so this needs `PostgresStore`.
 
-### 3 · Reliable, signed webhooks
+**Already have a transaction open?** Pass your own `pg` client:
 
 ```ts
-import { sendWebhook } from "@rahulchoudhary05/durabolt";
+await client.query("BEGIN");
+await client.query("UPDATE accounts SET active = true WHERE id = $1", [id]);
+await outbox.emitWithin(client, "account.activated", { id });
+await client.query("COMMIT");
+```
 
-// Durably enqueue; the Outbox worker signs, POSTs, and retries with backoff.
+`emitWithin` accepts any object with `query(text, params) => Promise<{ rows }>`, so an ORM's raw-query method can be adapted in a line or two.
+
+**Options per message:** `outbox.emit("topic", payload, { id, maxAttempts, availableAt })`. A repeated `id` is stored once; `availableAt` (epoch ms) delays delivery.
+
+**Delivery is at-least-once.** A message is never silently lost, but a handler can see one twice, for example if a worker dies just after finishing. Make handlers safe with one line:
+
+```ts
+outbox.on("order.created", (payload, message) =>
+  once(store, `email:${message.id}`, () => sendConfirmationEmail(payload)),
+);
+```
+
+#### Failures, dead letters and replay
+
+A failing handler is retried with exponential backoff and jitter. The default 10 attempts span about 8 minutes; `maxAttempts: 20` spans about 8 hours. After the last one the message becomes a **dead letter**: kept, never purged, and replayable.
+
+```ts
+outbox.on("account.sync", async (payload) => {
+  if (!isValid(payload)) throw new PermanentError("invalid payload"); // skip the retries
+  await sync(payload);
+});
+
+const dead = await outbox.deadLetters();                 // newest failures, with lastError
+for (const m of dead) console.log(m.topic, m.lastError);
+
+await outbox.redrive(dead[0].id); // try one again
+await outbox.redrive();           // or all of them
+```
+
+### 3 · Webhooks that arrive
+
+#### Sending
+
+```ts
+import { generateSecret, sendWebhook } from "@rahulchoudhary05/durabolt";
+
+const secret = generateSecret("standard"); // whsec_…  one per customer; store it
+
 await sendWebhook(store, {
   url: "https://customer.example.com/hooks",
   event: "invoice.paid",
   payload: { invoiceId, amount },
-  secret: endpointSigningSecret,
+  secret,
+  maxAttempts: 20, // keep trying for about 8 hours
 });
 ```
 
-Verify inbound webhooks on the receiving side:
+The webhook is stored, then signed and delivered by a running `Outbox`:
+
+- Anything but a 2xx is retried, **redirects included**. `Retry-After` is honoured, and `410 Gone` stops at once.
+- Signatures follow [Standard Webhooks](https://www.standardwebhooks.com), so customers can verify them **with an existing library in their own language**. durabolt's own `Durabolt-Signature` header is sent as well.
+
+To send a webhook atomically with a database write, enqueue it in the transaction:
 
 ```ts
-import { verify } from "@rahulchoudhary05/durabolt";
-
-verify({ secret, body: rawRequestBody, header: req.headers["durabolt-signature"] });
-// throws SignatureVerificationError on tamper / replay / bad secret
+await store.transaction(async (tx) => {
+  await tx.query("UPDATE invoices SET paid = true WHERE id = $1", [invoiceId]);
+  await store.outboxEnqueue({ topic: "invoice.paid", payload: { invoiceId }, url, secret }, tx);
+});
 ```
 
-A webhook send is, under the hood, just an outbox message with a `url` and `secret` attached — it rides the exact same delivery machinery described above.
+#### Receiving
 
-### Putting all three together — a realistic flow
+Works for webhooks sent by durabolt *and* by any other Standard Webhooks sender.
 
-```mermaid
-flowchart LR
-    REQ["Client POSTs<br/>/charge with<br/>Idempotency-Key"] --> ONCE["once(): reserve key,<br/>skip if already handled"]
-    ONCE --> TX["store.transaction():<br/>write order row +<br/>emitWithin(tx, 'order.paid')"]
-    TX --> COMMIT["COMMIT —<br/>order + event, atomically"]
-    COMMIT --> WORKER["Outbox worker<br/>picks up event"]
-    WORKER --> EMAIL["in-process handler:<br/>send confirmation email"]
-    WORKER --> HOOK["sendWebhook():<br/>notify customer's endpoint"]
+```ts
+// Next.js, Hono, …
+import { verifyWebhookRequest } from "@rahulchoudhary05/durabolt/web";
 
-    style REQ fill:#EEF2FF,stroke:#6366F1,color:#312E81
-    style ONCE fill:#DBEAFE,stroke:#3B82F6,color:#1E3A8A
-    style TX fill:#DCFCE7,stroke:#22C55E,color:#14532D
-    style COMMIT fill:#DCFCE7,stroke:#22C55E,color:#14532D
-    style WORKER fill:#F3E8FF,stroke:#A855F7,color:#581C87
-    style EMAIL fill:#FEF3C7,stroke:#F59E0B,color:#78350F
-    style HOOK fill:#FEF3C7,stroke:#F59E0B,color:#78350F
+export async function POST(request: Request) {
+  const { body, id } = await verifyWebhookRequest(request, { secret }); // throws if invalid
+  await once(store, `webhook:${id}`, () => handleEvent(JSON.parse(body)));
+  return new Response();
+}
 ```
 
-A retried request never double-charges (`once()`), the charge and the "notify everyone" event can never drift apart (`Outbox`), and the outbound notification to your customer is durable and provably sent (`Webhooks`). Three failure modes, three primitives, one small amount of code.
+```ts
+// Express: a signature covers the exact bytes sent, so keep the raw body
+import { verifyWebhook } from "@rahulchoudhary05/durabolt/express";
 
----
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      (req as any).rawBody = buf.toString("utf8");
+    },
+  }),
+);
+app.post("/hooks", verifyWebhook({ secret }), (req, res) => {
+  res.sendStatus(200);
+});
+```
 
-## Durable workflows — new in 0.1.5
+```ts
+// Anywhere else
+verifyStandardWebhook({ secret, body: rawBody, headers });
+verify({ secret, body: rawBody, header: headers["durabolt-signature"] });
+```
 
-`once()` makes a *single* side-effect exactly-once. Real operations are rarely a single step, though — a checkout *creates an order, charges a card, reserves stock, and emails a receipt*. If your process dies after the charge but before the receipt, what happens next?
+**Rotating a secret?** Every verifier accepts a list: `secret: [newSecret, oldSecret]`.
 
-`runWorkflow()` answers that. It chains steps into **one durable unit**: every step runs at most once, its result is persisted, and if the process crashes half-way, **re-running with the same `runId` resumes from the exact step that hadn't finished** — completed steps replay their stored results instead of re-executing. This is "durable execution" (the idea behind Temporal and Restate) delivered as a plain function call, with **no extra infrastructure and no new database tables** — it's built entirely on top of `once()`, so it runs on every store (in-memory, Postgres, or your own).
+### 4 · Durable workflows and sagas
+
+A checkout creates an order, charges a card, reserves stock and emails a receipt. If the process dies after the charge, what happens next?
 
 ```ts
 import { runWorkflow } from "@rahulchoudhary05/durabolt";
 
 const orderId = await runWorkflow(store, `checkout:${requestId}`, async (wf) => {
-  const order  = await wf.step("create-order", () => db.createOrder(cart));
-  const charge = await wf.step("charge",       () => stripe.charge(order.total));
+  const order = await wf.step("create-order", () => db.createOrder(cart));
+  const charge = await wf.step("charge", () => stripe.charge(order.total));
   await wf.step("reserve-stock", () => inventory.reserve(order.items));
-  await wf.step("send-receipt",  () => email.sendReceipt(order, charge));
+  await wf.step("send-receipt", () => email.sendReceipt(order, charge));
   return order.id;
 });
 ```
 
-If the worker is killed right after `charge` succeeds, the next run of the same `checkout:<requestId>` **does not charge again** — it replays the stored `create-order` and `charge` results and continues at `reserve-stock`. The card is charged exactly once no matter how many times the workflow is retried.
+Each finished step's result is saved. Run it again with the same id and it **continues at the first unfinished step**: `create-order` and `charge` return their stored results, and the work goes on at `reserve-stock`. No extra infrastructure, no extra tables.
 
-### Sagas — automatic rollback with `onError: "compensate"`
+#### Sagas: undo instead of resume
 
-Some steps can't just be "resumed" — if you've reserved a seat and taken a payment but ticketing fails, you need to *undo* the earlier work. Give a step a `compensate` handler and run the workflow in saga mode: on failure, durabolt runs the compensations of the completed steps **in reverse order**, each exactly-once.
+If you held a seat and took a payment but ticketing fails, the earlier work must be undone. Give steps a `compensate` handler:
 
 ```ts
 await runWorkflow(store, `booking:${requestId}`, async (wf) => {
@@ -253,299 +359,171 @@ await runWorkflow(store, `booking:${requestId}`, async (wf) => {
   });
   await wf.step("issue-ticket", () => tickets.issue(seat, charge)); // if this throws…
 }, { onError: "compensate" });
-// …durabolt refunds the charge, then releases the seat — automatically.
+// …the charge is refunded, then the seat is released.
 ```
 
-### The two failure strategies
-
-| `onError` | On failure it… | Use it when |
+| `onError` | On failure | Use it when |
 |---|---|---|
-| `"resume"` *(default)* | keeps completed steps and rethrows, so a re-run **continues from the failed step** | the operation is safe to finish later (retryable delivery, provisioning, ETL) |
-| `"compensate"` | runs each completed step's `compensate` **in reverse**, then rethrows | partial work must be **undone** if the whole thing can't complete (bookings, payments, multi-service transactions) |
+| `"resume"` *(default)* | Keeps finished steps; running again continues from the failed one | The work can be finished later: provisioning, imports, delivery |
+| `"compensate"` | Undoes finished steps in reverse order, then rethrows | Partial work must not remain: bookings, payments |
 
-### Good to know
+**Good to know**
 
-- **Step names must be unique within a run** and should be stable — the name is how a step's result is found on replay. Renaming a step means it will run again.
-- **Step results must be JSON-serialisable** (they're persisted by the store), just like `once()`.
-- **Results are kept forever by default** (`ttlMs: null`) — a step is durable execution state, not a short-lived cache. Pass `ttlMs` per step or per run to age them out.
-- **A compensated run is terminal.** After a saga rolls back, start a *new* `runId` to try the business operation again — this avoids ever double-compensating.
-- When a compensation itself throws, `runWorkflow` rejects with a **`WorkflowError`** whose `cause` is the original failure and whose `compensationErrors` lists exactly which rollbacks failed, so you can alert on a possibly-inconsistent state.
+- durabolt does not restart workflows by itself. Call `runWorkflow` again, for example from an outbox handler, which retries it for you.
+- Step names must be unique within a run, and stable: they are how stored results are found.
+- Step results must be JSON-serialisable. They are kept forever unless you pass `ttlMs`.
+- A rolled-back run never moves forward again. Repeating it only finishes compensations that failed; use a new id to start over.
+- If a compensation fails, you get a `WorkflowError` listing it in `compensationErrors`. Alert on that one.
 
----
+### Putting it together
 
-## Express integration
-
-```ts
-import express from "express";
-import { MemoryStore } from "@rahulchoudhary05/durabolt";
-import { idempotency, verifyWebhook } from "@rahulchoudhary05/durabolt/express";
-
-const store = new MemoryStore();
-await store.migrate();
-
-const app = express();
-app.use(
-  express.json({
-    verify: (req, _res, buf) => {
-      (req as any).rawBody = buf.toString("utf8");
-    },
-  }),
-);
-
-// Any route becomes idempotent via the `Idempotency-Key` header.
-app.post("/charge", idempotency(store), async (req, res) => {
-  const charge = await chargeCard(req.body.amount);
-  res.status(201).json({ charge });
-});
-
-// Verify signatures on inbound webhooks.
-app.post("/webhooks", verifyWebhook({ secret: process.env.WEBHOOK_SECRET! }), (req, res) => {
-  res.sendStatus(200);
-});
+```text
+POST /charge + Idempotency-Key
+      │
+      ▼
+idempotency()  ── seen before? ──▶ replay the stored response
+      │ new
+      ▼
+store.transaction()   order row + "order.paid" event   ── COMMIT, together
+      │
+      ▼
+Outbox worker ──┬──▶ handler: confirmation email
+                └──▶ signed webhook to the customer     ── retry ▸ dead letter ▸ redrive
 ```
 
-The raw-body capture in `express.json({ verify })` matters: signature verification needs the exact bytes that were sent, not a re-serialized version of parsed JSON, or the HMAC won't match. A full runnable demo lives in `examples/express-payments.ts`.
+Runnable versions are in [examples/](https://github.com/RahulChoudhary05/durabolt/tree/main/examples).
 
 ---
 
-## Running this in production
+## Running in production
 
-### Prerequisites
-
-- Node.js 18+
-- PostgreSQL 14+
-- `pg` peer dependency installed
-
-### Setup
+**Requirements:** Node.js 18+, PostgreSQL 14+, `pg`.
 
 ```ts
-import { PostgresStore } from "@rahulchoudhary05/durabolt/postgres";
-
 const store = new PostgresStore({
   connectionString: process.env.DATABASE_URL,
-  poolConfig: {
-    max: 20,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 5000,
-  },
+  poolConfig: { max: 20, connectionTimeoutMillis: 5_000 },
+  onPoolError: (error) => console.error("postgres connection lost", error),
 });
-
-await store.migrate(); // creates durabolt_idempotency + durabolt_outbox, safe on every boot
+// or reuse your own pool: new PostgresStore({ pool })
 ```
 
-You can also pass an existing pool: `new PostgresStore({ pool })`.
+### Workers
 
-### Deploying the outbox worker
+**Long-running process** (a server, or a dedicated worker on Kubernetes, ECS, Railway, Render):
 
-**Background loop (single process)** — best for single-server apps and development:
-```ts
-const outbox = new Outbox(store);
-outbox.start(); // polls every 1s
-```
-
-**`processOnce()` on a cron/serverless schedule** — best for AWS Lambda, Cloud Functions, Vercel:
-```ts
-export async function handler() {
-  const outbox = new Outbox(store);
-  const result = await outbox.processOnce();
-  console.log(`Delivered ${result.delivered}, retried ${result.retried}`);
-}
-```
-
-**Dedicated worker process** — best for Kubernetes, ECS, Railway, Render:
 ```ts
 const outbox = new Outbox(store, {
-  batchSize: 50,
-  pollIntervalMs: 500,
-  onDeadLetter: (msg, err) => {
-    console.error(`[ALERT] Message ${msg.id} dead-lettered:`, err);
-  },
-  onError: (err) => console.error(`[ALERT] Outbox worker error:`, err),
+  concurrency: 10,   // parallel deliveries per worker
+  batchSize: 20,     // messages claimed at a time
+  leaseMs: 30_000,   // must exceed your slowest handler
+  onDeadLetter: (message, error) => alertTeam(message, error),
+  onError: (error) => console.error("outbox worker", error),
 });
-
 outbox.start();
 
 process.on("SIGTERM", async () => {
-  await outbox.stop();
+  await outbox.stop(); // finishes the current batch
   await store.close();
-  process.exit(0);
 });
 ```
 
-**Recommended: 2–4 workers per outbox.** `FOR UPDATE SKIP LOCKED` means multiple workers can safely run at once — no coordination code needed.
-
-### Monitoring
-
-| Metric | How to check | What it means |
-|---|---|---|
-| Pending messages | `store.outboxCounts().pending` | Messages waiting for delivery |
-| Dead messages | `store.outboxCounts().dead` | Messages that exhausted retries |
-| Delivery rate | Count `processOnce().delivered` over time | Throughput |
-| Retry rate | Count `processOnce().retried` over time | Downstream health |
+**Serverless or cron** (Lambda, Vercel, Cloud Functions):
 
 ```ts
-app.get("/health", async (req, res) => {
-  const counts = await store.outboxCounts();
-  res.json({ status: counts.dead > 10 ? "degraded" : "healthy", outbox: counts });
-});
-```
-
-### Backup and recovery
-
-durabolt's data lives in your own Postgres database, so ordinary Postgres backup procedures apply. To re-drive dead-lettered messages: query `SELECT * FROM durabolt_outbox WHERE status = 'dead'`, fix whatever caused the failure, then reset those rows to `status = 'pending', attempts = 0`.
-
-### Crash recovery for in-flight keys
-
-If a process reserves an idempotency key and then dies mid-operation, that key must not stay locked until its result TTL (default 24h). `once()` guards against this: while your `fn` runs it **heartbeats** the reservation, and a caller that finds a reservation untouched past `staleAfterMs` (default 30s) may reclaim it and run the operation. Tune it to sit safely above your slowest operation:
-
-```ts
-await once(store, key, fn, { staleAfterMs: 60_000 }); // reclaim after 60s of silence
-```
-
-The Express `idempotency()` middleware exposes the same `staleAfterMs` option, but the HTTP path does not heartbeat — set it above your longest request time, or leave it unset to keep a key reserved until its TTL.
-
-### Retention / cleanup
-
-Delivered outbox rows and expired idempotency records accumulate over time. Both stores expose `purge()` — run it periodically (cron, or `processOnce()`-adjacent) to keep the tables lean. Dead-lettered messages are **never** purged, so you can always inspect and replay them.
-
-```ts
-const { outboxDeleted, idempotencyDeleted } = await store.purge({
-  deliveredOlderThanMs: 7 * 24 * 60 * 60 * 1000, // drop delivered rows after 7 days
-  expiredIdempotency: true,                       // drop expired idempotency records
-});
-```
-
-### Security in production
-
-- Always use TLS for Postgres connections.
-- Store `WEBHOOK_SECRET` in environment variables or a secrets manager, and rotate it periodically.
-- Use a read replica for monitoring queries if your outbox table gets large.
-- Size `poolConfig.max` to what your Postgres instance can actually support.
-
----
-
-## How the internals actually work
-
-```mermaid
-flowchart TB
-    APP["Your Application"]
-
-    subgraph CORE["Durabolt Core"]
-        ONCE["once()<br/>Idempotency Wrapper"]
-        OUTBOX["Outbox<br/>Worker + Emitter"]
-        HOOKS["Webhooks<br/>sign · verify · deliver"]
-        IFACE["Store Interface (pluggable)"]
-        ONCE --> IFACE
-        OUTBOX --> IFACE
-        HOOKS --> IFACE
-    end
-
-    APP --> CORE
-    IFACE --> MEM["MemoryStore<br/>dev / tests"]
-    IFACE --> PG["PostgresStore<br/>production"]
-    PG --> DB[("PostgreSQL<br/>durabolt_idempotency<br/>durabolt_outbox")]
-
-    style APP fill:#EEF2FF,stroke:#6366F1,stroke-width:2px,color:#1E1B4B
-    style CORE fill:#F8FAFC,stroke:#94A3B8,stroke-width:1px,color:#0F172A
-    style ONCE fill:#DBEAFE,stroke:#3B82F6,color:#1E3A8A
-    style OUTBOX fill:#DCFCE7,stroke:#22C55E,color:#14532D
-    style HOOKS fill:#FEF3C7,stroke:#F59E0B,color:#78350F
-    style IFACE fill:#F1F5F9,stroke:#64748B,color:#0F172A
-    style MEM fill:#F3E8FF,stroke:#A855F7,color:#581C87
-    style PG fill:#E0F2FE,stroke:#0EA5E9,color:#0C4A6E
-    style DB fill:#0EA5E9,stroke:#0369A1,color:#FFFFFF
-```
-
-| Layer | Responsibility |
-|---|---|
-| **Primitives** (`once`, `Outbox`, webhooks) | Business-logic safety guarantees. Pure functions and classes — framework-agnostic. |
-| **Store interface** (`Store` type) | The one abstract persistence contract everything else is built on. Swap implementations without touching business code. |
-| **MemoryStore** | In-process `Map`-backed store. Zero dependencies. For unit tests, demos, and single-process local dev — not for production. |
-| **PostgresStore** | The production store, built on a `pg` pool. Atomic `INSERT ... ON CONFLICT` for idempotency, `FOR UPDATE SKIP LOCKED` for safe multi-worker outbox draining. |
-| **Express adapter** | Drop-in middleware — `idempotency()` and `verifyWebhook()`. |
-
-The **Store interface is the only coupling point** in the entire system. Everything above it — idempotency logic, outbox semantics, webhook signing — is plain business logic that doesn't know or care whether it's talking to Postgres or an in-memory `Map`. That's what makes `MemoryStore` a legitimate testing tool: your tests exercise the exact same code paths production does, just against a faster, disposable backend.
-
-### Idempotency — the full picture
-
-```mermaid
-stateDiagram-v2
-    [*] --> null: key doesn't exist / expired
-    null --> pending: idempotencyBegin()
-    pending --> completed: fn() succeeds
-    pending --> null: fn() throws — key released
-    completed --> [*]
-```
-
-- **Atomic reservation** via `INSERT ... ON CONFLICT` (Postgres) or a `Map.has` check (Memory) — only one caller can ever win.
-- **Concurrent-duplicate coalescing** — a second caller with the same key polls the store and shares the first call's eventual result, instead of failing or re-running anything.
-- **Fail-release** — a thrown error deletes the reservation, so the *next* attempt gets a clean run instead of being permanently blocked.
-- **TTL expiry** — results aren't kept forever; past the TTL, the key becomes available for reuse.
-
-### Transactional outbox — the full picture
-
-```mermaid
-stateDiagram-v2
-    [*] --> pending: enqueued in TX
-    pending --> claimed: worker leases (SKIP LOCKED)
-    claimed --> delivered: success
-    claimed --> pending: failure — reschedule (backoff)
-    claimed --> dead: attempts exhausted
-    delivered --> [*]
-    dead --> [*]: manual inspection / replay
-```
-
-- **No dual-write bug, by construction** — the outbox insert lives inside your own transaction. Roll it back and the event simply never existed.
-- **At-least-once delivery** — pair it with `once()` or the `Durabolt-Id` header to make handlers idempotent.
-- **Lease-based claiming** — `FOR UPDATE SKIP LOCKED` locks due messages from other workers for the lease duration. A crashed worker's lease simply times out and someone else picks the message back up.
-- **Exponential backoff with jitter** — `baseMs * factor^(attempt-1)`, randomized so a burst of failures doesn't hammer a downstream endpoint in lockstep.
-- **Dead-letter queue** — after `maxAttempts` genuine failures, the message moves to `dead` and `onDeadLetter` fires.
-
-### Webhooks — the full picture
-
-Signature format:
-```
-Durabolt-Signature: t=<unix_seconds>,v1=<hmac_hex>
-hmac = HMAC-SHA256(secret, "<t>.<body>")
-```
-
-- **HMAC-SHA256** proves the sender knows a shared secret, with no public-key infrastructure needed.
-- **The timestamp is signed, not just attached** — a captured old request can't be replayed later, because a stale `t` fails the tolerance check.
-- **`timingSafeEqual()` for comparison** — closes the timing side-channel a naive `===` would leak.
-- **A tolerance window** (default 300s) absorbs normal clock drift between sender and receiver without meaningfully weakening replay protection.
-
----
-
-## Storage layer
-
-### The `Store` interface
-
-```typescript
-interface Store {
-  migrate(): Promise<void>;
-  close(): Promise<void>;
-
-  // Idempotency
-  idempotencyBegin(key: string, ttlMs: number | null): Promise<IdempotencyBeginResult>;
-  idempotencyComplete(key: string, response: unknown): Promise<void>;
-  idempotencyFail(key: string): Promise<void>;
-  idempotencyGet(key: string): Promise<IdempotencyRecord | null>;
-
-  // Outbox
-  transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
-  outboxEnqueue(message: NewOutboxMessage, tx?: Tx): Promise<OutboxMessage>;
-  outboxClaim(limit: number, now: number, leaseMs: number): Promise<OutboxMessage[]>;
-  outboxMarkDelivered(id: string): Promise<void>;
-  outboxReschedule(id: string, attempts: number, availableAt: number, error: string): Promise<void>;
-  outboxMarkDead(id: string, attempts: number, error: string): Promise<void>;
-  outboxGet(id: string): Promise<OutboxMessage | null>;
-  outboxCounts(): Promise<OutboxCounts>;
+export async function handler() {
+  const { delivered, retried, dead } = await new Outbox(store).processOnce();
+  console.log({ delivered, retried, dead });
 }
 ```
 
-This interface is the only coupling in the whole system. Implement it against any SQL database with row-level locking, and you get durabolt on your own infrastructure, not just Postgres.
+Run as many workers as you like: `FOR UPDATE SKIP LOCKED` keeps them from claiming the same message.
 
-### Postgres schema (auto-created by `migrate()`)
+### Instant delivery
+
+Messages emitted through a running `Outbox` are handled immediately. When the producer is a **different process**, workers find messages on the next poll (1 s), or at once with Postgres `LISTEN/NOTIFY`:
+
+```ts
+new PostgresStore({ connectionString, notify: true }); // in producers and workers
+```
+
+This holds one connection per worker and needs a direct connection, not a transaction-pooling PgBouncer. Polling continues underneath, so a missed notification only costs latency. `NOTIFY` briefly serialises commits, so leave it off at very high write rates.
+
+### Monitoring and cleanup
+
+```ts
+app.get("/health", async (_req, res) => {
+  const outbox = await store.outboxCounts(); // { pending, delivered, dead }
+  res.json({ status: outbox.dead > 10 ? "degraded" : "healthy", outbox });
+});
+
+// Daily: drop delivered messages after 7 days, and expired idempotency keys.
+await store.purge({ deliveredOlderThanMs: 7 * 24 * 60 * 60 * 1000 });
+```
+
+A growing `pending` means too few workers or a slow receiver. Any `dead` deserves a look.
+
+### Checklist
+
+- [ ] `scope` includes the user or tenant on multi-user endpoints
+- [ ] The same idempotency key is passed on to providers that support one (Stripe, Adyen, …)
+- [ ] `leaseMs` is longer than your slowest handler
+- [ ] `onDeadLetter` and `onError` reach someone
+- [ ] `purge()` runs on a schedule
+- [ ] Servers are NTP-synced, as workers compare timestamps
+- [ ] Customer-supplied webhook URLs go through an [egress proxy](#security)
+
+---
+
+## How it works
+
+```text
+             your application
+                    │
+  ┌─────────────────┴──────────────────┐
+  │ once() · Outbox · webhooks ·       │   plain functions, no framework
+  │ runWorkflow() · HTTP adapters      │
+  └─────────────────┬──────────────────┘
+              Store interface              the only coupling point
+          ┌─────────┴─────────┐
+     MemoryStore        PostgresStore ──▶ durabolt_idempotency, durabolt_outbox
+     dev and tests      production
+```
+
+**Idempotency key**
+
+```text
+(none) ──reserve──▶ pending ──success──▶ completed ──TTL──▶ (none)
+                       ├──error──▶ (none)
+                       └──no heartbeat for staleAfterMs──▶ taken over
+```
+
+- Reserving, or reading a stored result, is one `INSERT … ON CONFLICT` round trip.
+- Every reservation has a **fencing token**: a stalled process that wakes up late cannot overwrite or release its successor's reservation.
+
+**Outbox message**
+
+```text
+pending ──claim (lease)──▶ in flight ──2xx / handler returns──▶ delivered
+   ▲                           ├──error──▶ back to pending, after backoff
+   └── lease expires ◀─crash───┤
+                               └──attempts used up, 410, PermanentError──▶ dead ──redrive()──▶ pending
+```
+
+- A crashed worker needs no coordinator. Its lease runs out and another worker takes the message.
+- A worker whose lease has expired cannot overturn the outcome recorded by the next one.
+
+**Webhook signatures**
+
+```text
+webhook-signature:   v1,<base64 HMAC-SHA256 of "<id>.<timestamp>.<body>">     Standard Webhooks
+Durabolt-Signature:  t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">
+```
+
+The timestamp is part of what is signed, so an old request cannot be replayed outside the tolerance window (5 minutes).
+
+<details>
+<summary><b>Postgres schema</b> (created by <code>migrate()</code>)</summary>
 
 ```sql
 CREATE TABLE IF NOT EXISTS durabolt_idempotency (
@@ -577,299 +555,202 @@ CREATE INDEX IF NOT EXISTS durabolt_outbox_ready_idx
   ON durabolt_outbox (status, available_at);
 ```
 
-Two tables. That's the entire durability layer. No schema migrations to coordinate with a broker — it lives right next to the tables it's protecting.
+</details>
 
-### Store Conformance Kit
+### Tested by breaking it
 
-`@rahulchoudhary05/durabolt/conformance` exports a reusable test suite that validates any `Store` implementation against the full contract:
+The [chaos suite](https://github.com/RahulChoudhary05/durabolt/tree/main/chaos) runs against a real Postgres:
+
+| Scenario | What it checks |
+|---|---|
+| **`kill -9` mid-delivery** | The lease expires and another worker delivers the message |
+| **Many workers at once** | No deadlocks, no message left behind |
+| **Clock skew** | Claiming and signature checks hold within tolerance |
+| **Network failure** | Dropped connections and 500s are rescheduled, never marked delivered |
+
+```bash
+export DATABASE_URL=postgres://localhost/throwaway_db
+npm run test:chaos:install   # once
+npm run test:chaos
+```
+
+### Bring your own database
+
+Implement the [`Store`](https://github.com/RahulChoudhary05/durabolt/blob/main/src/types.ts) interface for MySQL, SQLite, CockroachDB or anything with atomic upserts and row locking. Then check it with the same conformance suite the built-in stores pass, in any test framework:
 
 ```ts
+import * as vitest from "vitest"; // or node:test, or @jest/globals
 import { conformanceSuite } from "@rahulchoudhary05/durabolt/conformance";
-import { MyStore } from "./my-store";
 
-conformanceSuite({ name: "MyStore", factory: () => new MyStore() });
+conformanceSuite({ name: "MyStore", factory: () => new MyStore(), runner: vitest });
 ```
-
-> The kit is built on [Vitest](https://vitest.dev). Vitest is an **optional peer
-> dependency** — it is not bundled into durabolt and adds nothing to a normal
-> install; you only need it in your own dev dependencies (which you already have
-> if you write Vitest tests) to run the suite.
-
-It runs the idempotency lifecycle (reserve, complete, fail, expire, concurrent-begin) and the full outbox lifecycle (enqueue, claim, deliver, reschedule, dead-letter, counts) against your implementation. This is what turns "bring your own database" from a documentation promise into a provable guarantee — anyone can implement `Store` for MySQL, SQLite, or CockroachDB and prove it works by running this suite, without needing anyone to personally vouch for it.
-
-### Why Postgres instead of standing up a queue?
-
-| Requirement | Queue (RabbitMQ, SQS) | Postgres (durabolt) |
-|---|---|---|
-| Transactional atomicity with your writes | Needs extra coordination — this *is* the outbox pattern, bolted on | Native — literally the same transaction |
-| Crash-safe claiming | Built-in ack/nack | Lease-based, via `FOR UPDATE SKIP LOCKED` |
-| Idempotency storage | A separate store to maintain | The same database, one more table |
-| New infrastructure to run | You stand up and operate a broker | Zero — it's already running |
-| Operational surface area | Another system that pages you at 3am | The database your team already knows how to keep alive |
-
----
-
-## Concurrency & crash recovery, concretely
-
-**No two workers ever claim the same message.** `FOR UPDATE SKIP LOCKED` is the entire guarantee, and it's Postgres's own row-locking doing the work — not application-level coordination that could itself have bugs.
-
-```mermaid
-sequenceDiagram
-    participant W1 as Worker (crashes)
-    participant DB as durabolt_outbox
-    participant W3 as Worker 3
-
-    Note over W1: T=0 — claims message 7, lease=30s
-    W1->>DB: BEGIN delivery (HTTP POST)
-    Note over W1: T=1 — 🔴 worker crashes
-    Note over DB: T=15 — message locked, no one can claim
-    Note over DB: T=30 — lease expires, message available again
-    W3->>DB: claim message 7
-    W3->>DB: deliver + mark delivered
-    Note over W3: ✅ delivered at-least-once, no data loss
-```
-
-A worker dying mid-delivery doesn't lose the message and doesn't need a heartbeat mechanism, a coordinator, or manual intervention. Time itself recovers it.
-
-## The chaos test suite — proving it, not just claiming it
-
-Documentation and TypeScript strict mode don't prove a durability library is correct — surviving an actual process kill does. The `chaos/` directory runs destructive tests against a real Postgres instance:
-
-| Scenario | What it proves |
-|---|---|
-| **Kill -9 mid-delivery** | A worker is `SIGKILL`ed while an HTTP POST is in flight. The lease expires and another worker re-claims and delivers the message — zero data loss, zero silent duplication. |
-| **Concurrency load** | 10–50 workers drain the outbox simultaneously under `FOR UPDATE SKIP LOCKED` contention. No deadlocks, no double-claims, every message ends up delivered or dead-lettered. |
-| **Clock skew** | Negative and positive skew between app and database clocks, plus webhook signature timestamp drift. Claiming and verification behave correctly within the tolerance window. |
-| **Partial network failure** | The webhook receiver drops the connection mid-POST or returns a 500. The message is rescheduled with an incremented attempt count — never lost, never falsely marked delivered. |
-
-```bash
-psql $DATABASE_URL -f chaos/setup.sql   # install schema once
-npm run test:chaos                       # run the full chaos suite
-```
-
-Every "this is safe under failure" claim in this document is backed by a test in that directory, not just by test count or strict-mode TypeScript.
-
----
-
-## Security design
-
-| Concern | Mitigation |
-|---|---|
-| Replay attacks | The timestamp `t` is signed *inside* the HMAC payload. Anything outside the tolerance window (default 300s) is rejected outright. |
-| Signature forgery | HMAC-SHA256 with a 256-bit secret — without the secret, there's no way to produce a signature that verifies. |
-| Timing side-channels | Signature comparison uses `timingSafeEqual()`, never a plain `===`. |
-| Weak or guessable secrets | `generateSecret()` uses `crypto.randomBytes(32)` — real cryptographic entropy. |
-| Man-in-the-middle | Webhook signing authenticates the sender; it does not encrypt the transport. TLS is still mandatory in production. |
-
-### Generating a `WEBHOOK_SECRET`
-
-```ts
-import { generateSecret } from "@rahulchoudhary05/durabolt";
-const secret = generateSecret(); // => "a1b2c3d4..."
-```
-
-Or from the command line:
-```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-# or
-openssl rand -hex 32
-```
-
-Treat the output exactly like a password — anyone who has it can forge webhooks that look like they came from you.
-
-### Supply-chain safety
-
-durabolt is built to be easy to audit and safe to install:
-
-| Guarantee | Detail |
-|---|---|
-| **Zero runtime dependencies** | The core installs nothing transitive. `pg`, `express`, and `vitest` are *optional peer dependencies* — you pull in only the ones you actually use. |
-| **No install scripts** | There is no `preinstall`/`install`/`postinstall`/`prepare` hook. `npm install` never executes durabolt code on your machine. |
-| **Minimal published surface** | The tarball ships only `dist/` (unminified JS + `.d.ts`), `README`, `LICENSE`, and `CHANGELOG` — no tests, no source maps, no tooling, no binaries. |
-| **No eval, no shell, no filesystem** | Runtime code uses only Node's `crypto` and the global `fetch`. It never calls `eval`/`new Function`, never spawns a shell, and never touches the filesystem. |
-| **No ambient environment reads** | durabolt reads no environment variables on its own — *you* pass connection strings and secrets in explicitly. |
-| **Published with provenance** | Releases are published from CI with [npm provenance](https://docs.npmjs.com/generating-provenance-statements) attestation, so you can verify the tarball was built from this repo's tagged source. |
-
-> **A note on security scanners.** Automated supply-chain scanners often report generic, ecosystem-wide heuristics ("network access", "new author", "unmaintained dependency") that describe the *category* of a package or its wider dependency graph, not a defect. durabolt's own shipped code contains no `eval`, no shell access, and no install scripts — "network access" simply reflects that webhook delivery makes outbound HTTPS requests, which is the feature you install it for.
-
-The only outbound network activity durabolt performs is the webhook HTTP `POST` you explicitly enqueue via `sendWebhook`/`deliverWebhook`. Nothing else phones home.
-
----
-
-## API surface
-
-| Import | Exports |
-|---|---|
-| `@rahulchoudhary05/durabolt` | `once`, `Outbox`, `runWorkflow`, `generateSecret`, `sendWebhook`, `verify`, `sign`, `buildSignatureHeader`, `parseSignatureHeader`, `deliverWebhook`, `MemoryStore`, `backoff`, `sleep`, `generateId`, `VERSION`, errors (incl. `WorkflowError`), types |
-| `@rahulchoudhary05/durabolt/postgres` | `PostgresStore` |
-| `@rahulchoudhary05/durabolt/express` | `idempotency`, `verifyWebhook` |
-| `@rahulchoudhary05/durabolt/conformance` | `conformanceSuite` |
-
-Bring your own database by implementing the `Store` interface (`src/types.ts`) and validate it with the conformance kit.
-
----
-
-## How it compares
-
-| Feature | **durabolt** | Temporal / Restate | pg-boss / graphile-worker | Inngest / Svix |
-|---|:---:|:---:|:---:|:---:|
-| Infrastructure | Your existing DB | Separate server cluster | Postgres | SaaS (data leaves infra) |
-| Exactly-once idempotency | ✅ Built-in | ✅ Built-in | ❌ Must hand-roll | ❌ Not provided |
-| Transactional outbox | ✅ Atomic | ✅ Via workflow | ❌ Separate enqueue | ❌ Via webhook only |
-| Durable workflows (resume-on-crash) | ✅ `runWorkflow` | ✅ Core feature | ❌ Not provided | ⚠️ Step functions (SaaS) |
-| Saga / compensation | ✅ `onError: "compensate"` | ✅ Built-in | ❌ Must hand-roll | ⚠️ Limited |
-| Signed webhooks | ✅ Built-in | ❌ Not provided | ❌ Not provided | ✅ Via their platform |
-| Multi-worker safety | ✅ `FOR UPDATE SKIP LOCKED` | ✅ SDK-managed | ✅ Depends on impl | ✅ SaaS-managed |
-| Store conformance kit | ✅ Exported suite | N/A (proprietary) | ❌ | ❌ |
-| Chaos test suite | ✅ Kill-9, concurrency, skew, network failure | ❌ published | ❌ | ❌ |
-| Zero deps (core) | ✅ Yes | ❌ Heavy SDK | ❌ Requires client lib | ❌ SDK required |
-| Adoption model | One function at a time | Full programming model | Job queue | Full platform |
-| Cost | Free (OSS) | Server costs + pricing | Free (OSS) | Per-event pricing |
-
-`pg-boss` and `graphile-worker` are the closest thing to real competition — both are Postgres-native job queues. durabolt isn't a job queue; it's idempotency, transactional atomicity, and signed delivery as separable primitives. If what you actually need is a job queue with cron scheduling, those two are a better fit than durabolt.
-
----
-
-## When to reach for it — and when not to
-
-**Use durabolt when you:**
-- Handle payments, money, or billing, where a duplicate operation is a real financial problem
-- Send critical emails or notifications that can't just silently fail
-- Integrate with third-party APIs where a duplicate call has consequences
-- Need reliable webhook delivery to customers, with proof of what was actually sent
-- Run on Postgres and want to avoid adding Kafka, RabbitMQ, or SQS for this one problem
-
-**Look elsewhere when you:**
-- Need genuinely *exactly-once* delivery — durabolt is **at-least-once** by design
-- Need cross-service saga orchestration with compensating rollbacks — that's Temporal's job
-- Don't run on SQL and can't implement the `Store` interface against what you do run
-
----
-
-## Frequently asked
-
-**"At-least-once" — doesn't that mean I can still get duplicates?**
-At the delivery layer, yes — that's the only honest guarantee a system can make without a distributed transaction across two independent systems. What durabolt actually guarantees is that the event will never be lost, and `once()` plus the `Durabolt-Id` header make handling the same event twice a no-op instead of a bug.
-
-**Why not just use a message queue?**
-A queue solves delivery, not atomicity with your database write — you still have to hand-build the outbox pattern on top of it. durabolt gives you that atomicity natively, because the "queue" is just rows in the same database as your business data.
-
-**Is this production-ready?**
-The primitives are built on production-grade Postgres patterns (`INSERT ... ON CONFLICT`, `FOR UPDATE SKIP LOCKED`, lease-based recovery), and the chaos suite exercises exactly the failure modes production traffic will hit. Run `npm run test:chaos` against your own Postgres deployment and review the production section above before relying on it for critical paths.
-
-**Can I run this without Postgres?**
-Yes, for development — `MemoryStore` is a real, fully functional implementation, just not durable or multi-process. For production you need a `Store` backed by atomic upserts and row-level locking; `PostgresStore` ships in the box, or implement the interface yourself and validate it with the conformance kit.
-
-**What happens to a message after it dead-letters?**
-It stops retrying automatically and sits in `dead` status with `last_error` recorded, so you can inspect why it failed and manually replay it — nothing is deleted or silently discarded.
 
 ---
 
 ## Performance
 
-Numbers below are **MemoryStore** (in-process, no network) — useful for understanding the overhead of the primitives themselves, not a substitute for real database throughput:
+Postgres 17 on a Windows laptop, with client and server on the same machine:
 
-| Test | Ops | Avg time | Throughput |
-|---|---|---|---|
-| Idempotency (new keys) | 1000 | 4μs | 258,639 ops/s |
-| Idempotency (replay) | 1000 | 2μs | 443,066 ops/s |
-| Outbox enqueue | 1000 | 5μs | 183,753 ops/s |
-| Webhook sign + verify | 1000 | 12μs | 82,133 ops/s |
+| | 0.1.5 | 0.1.6 | |
+|---|---:|---:|---|
+| Deliver 100 webhooks to a 50 ms endpoint, one worker | 6.5 s | **0.67 s** | parallel delivery |
+| `emit()` to handler, idle worker | 820 ms | **17 ms** | no waiting for a poll |
+| Queries while 10 duplicates wait on a 1 s call | 197 | **22** | shared in-process |
+| `once()` replay | 1,311/s | **1,673/s** | 1 query, was 3 |
+| `once()` new key | 819/s | 753/s | 2 queries, was 3 |
 
-*Run `npx tsx benchmark/benchmark.ts` to reproduce.*
-
-Real-world PostgresStore throughput depends on your database latency, connection pool size, and worker count — run `npm run test:chaos` against your own deployment to get numbers that mean something for your setup, rather than trusting an in-memory `Map` benchmark to answer that question.
+A new key is no faster here, where a round trip costs almost nothing. The saved query matters when the database is across a network. Measure your own setup with [`benchmark/postgres.mjs`](https://github.com/RahulChoudhary05/durabolt/blob/main/benchmark/postgres.mjs).
 
 ---
 
-## Tech stack
+## Security
 
-| Component | Technology |
+| Concern | What durabolt does |
 |---|---|
-| Runtime | Node.js 18+ |
-| Language | TypeScript 5.5 |
-| Build | tsup (ESM + CJS + DTS) |
-| Tests | Vitest |
-| Chaos testing | Vitest + `child_process.fork()` + ephemeral HTTP servers |
-| Store conformance | Exported Vitest suite |
-| Dev store | In-memory (`Map`) |
-| Prod store | PostgreSQL via `pg` |
-| Crypto | Node `crypto` module (HMAC-SHA256) |
-| Framework adapters | Express 4.x / 5.x |
-| CI/CD | GitHub Actions |
+| Forged signatures | HMAC-SHA256; empty secrets are rejected; `generateSecret()` gives 256 bits of randomness |
+| Replayed requests | The timestamp is signed, and rejected outside the tolerance window |
+| Timing attacks | Signatures are compared with `timingSafeEqual()` |
+| Redirect tricks | Webhook redirects are never followed |
 
-## Project structure
+**Your side of it**
 
-```
-src/
-├── index.ts              # Public API exports
-├── types.ts               # Store interface & shared types
-├── errors.ts              # Error classes
-├── idempotency.ts         # once() implementation
-├── outbox.ts              # Outbox class with background worker
-├── webhooks.ts             # Sign, verify, deliver webhooks
-├── retry.ts                # Exponential backoff with jitter
-├── util.ts                 # Helpers
-├── conformance/
-│   └── index.ts            # Store Conformance Kit
-├── stores/
-│   ├── memory.ts            # MemoryStore
-│   └── postgres.ts          # PostgresStore
-└── adapters/
-    └── express.ts           # idempotency() & verifyWebhook()
+- **Customer-supplied URLs (SSRF):** durabolt posts to whatever URL you store. Send that traffic through an egress proxy (`new Outbox(store, { fetchImpl })`) or an isolated network, so it cannot reach internal services.
+- Signing authenticates; it does not encrypt. Use HTTPS, and TLS to Postgres.
+- Webhook secrets are stored in `durabolt_outbox` so that retries can be signed. Protect that table like any credential.
 
-chaos/                        # Chaos test suite (requires real Postgres)
-├── index.ts
-├── setup.sql
-├── worker-process.ts
-├── helpers/
-│   ├── postgres.ts
-│   ├── worker.ts
-│   └── server.ts
-└── scenarios/
-    ├── kill-mid-delivery.ts
-    ├── concurrency-load.ts
-    ├── clock-skew.ts
-    └── partial-network-failure.ts
+**Supply chain**
 
-test/
-├── idempotency.test.ts
-├── outbox.test.ts
-├── webhooks.test.ts
-└── stress.test.ts
+- **Zero runtime dependencies**, and one optional peer: `pg`.
+- **No install scripts**, no `eval`, no shell, no file access, no environment variables read.
+- Readable, unminified output, published from CI with [npm provenance](https://docs.npmjs.com/generating-provenance-statements).
+- Security scanners report "network access". That is the webhook `POST` you ask for; nothing else leaves your process.
 
-examples/
-├── express-payments.ts
-├── stripe-production-flow.ts
-└── README.md
+Found a vulnerability? See [SECURITY.md](https://github.com/RahulChoudhary05/durabolt/blob/main/SECURITY.md).
 
-benchmark/
-└── benchmark.ts
+---
 
-.github/workflows/
-├── ci.yml
-└── release.yml
-```
+## How it compares
 
-## Development flow
+| | **durabolt** | pg-boss / graphile-worker | Temporal / Restate | Svix |
+|---|:---:|:---:|:---:|:---:|
+| Runs on | Your Postgres | Your Postgres | Its own server or cloud | SaaS or its own server |
+| Enqueue inside your transaction | ✅ | ✅ | ❌ | ❌ |
+| `Idempotency-Key` middleware for your own routes | ✅ | ❌ | ❌ | ❌ |
+| Signed webhook delivery | ✅ | ❌ | ❌ | ✅ |
+| Resumable workflows and sagas | ✅ Basic | ❌ | ✅ Full: timers, signals, UI | ❌ |
+| Cron, priorities, job queues | ❌ | ✅ | Partly | ❌ |
+| Customer-facing webhook portal | ❌ | ❌ | ❌ | ✅ |
+
+**Use durabolt when** you handle payments, orders, emails, third-party APIs or outbound webhooks in a Node.js app on Postgres, and don't want to run a broker for it.
+
+**Choose something else for**
+
+- cron schedules, priorities or rate-limited queues: [pg-boss](https://github.com/timgit/pg-boss) or [graphile-worker](https://github.com/graphile/worker)
+- long-running workflows with timers and signals: [Temporal](https://temporal.io) or [Restate](https://restate.dev)
+- streaming events to many consumers: Kafka
+- strict message ordering: durabolt claims oldest-first, but delivers in parallel
+
+---
+
+## FAQ
+
+**At-least-once: so can I still get duplicates?**
+At the delivery layer, yes. No system can avoid that across two independent machines. The event is not lost, and `once()` with the message id turns a second delivery into a no-op.
+
+**Why not a message queue?**
+A queue delivers messages, but cannot commit together with your database write. You would still need an outbox in front of it.
+
+**Is it production-ready?**
+It is young (0.x) and built on well-understood Postgres patterns, and its failure handling is tested against a real database. Read the [checklist](#checklist), run the chaos suite on your own setup, and pin the version.
+
+**Can I use it without Postgres?**
+For development, yes: `MemoryStore`. For production, implement `Store` for your database.
+
+**Does it work with Prisma, Drizzle, Knex or TypeORM?**
+`once()`, webhooks and workflows are independent of your ORM. For `emitWithin`, wrap the ORM transaction's raw-query method as `{ query(text, params) }` returning `{ rows }`.
+
+**Do I need to migrate when upgrading to 0.1.6?**
+No schema change. A few defaults changed; see the [changelog](https://github.com/RahulChoudhary05/durabolt/blob/main/CHANGELOG.md).
+
+---
+
+## API reference
+
+| Import | Exports |
+|---|---|
+| `@rahulchoudhary05/durabolt` | `once` · `Outbox` · `runWorkflow` · `sendWebhook` · `deliverWebhook` · `verify` · `verifyStandardWebhook` · `generateSecret` · `sign` · `buildSignatureHeader` · `parseSignatureHeader` · `MemoryStore` · `backoff` · `sleep` · `generateId` · `VERSION` · errors · types |
+| `…/durabolt/postgres` | `PostgresStore` |
+| `…/durabolt/express` | `idempotency` · `verifyWebhook` |
+| `…/durabolt/web` | `withIdempotency` · `verifyWebhookRequest` |
+| `…/durabolt/conformance` | `conformanceSuite` |
+
+<details>
+<summary><b><code>once()</code> options</b></summary>
+
+| Option | Default | Meaning |
+|---|---|---|
+| `ttlMs` | 24 hours | How long a result is kept after it completes; `null` = forever |
+| `waitForPendingMs` | 10 s | How long a duplicate waits before `IdempotencyConflictError` |
+| `staleAfterMs` | 30 s | Silence after which a crashed holder's key can be taken over; `null` = never |
+| `heartbeatIntervalMs` | ⅓ of `staleAfterMs` | How often a running call refreshes its reservation |
+| `pollIntervalMs` | 50 ms | First poll interval when waiting on another process; backs off to 10× |
+
+</details>
+
+<details>
+<summary><b><code>Outbox</code> options and methods</b></summary>
+
+| Option | Default | Meaning |
+|---|---|---|
+| `concurrency` | 10 | Parallel deliveries; `1` = one at a time |
+| `batchSize` | 20 | Messages claimed per pass |
+| `pollIntervalMs` | 1 s | Delay between polls |
+| `leaseMs` | 30 s | How long a claimed message is hidden from other workers |
+| `httpTimeoutMs` | 10 s | Timeout per webhook attempt |
+| `backoff` | `{ baseMs: 1000, factor: 2, maxMs: 3600000, jitter: 0.2 }` | Retry schedule |
+| `fetchImpl` | global `fetch` | For proxies and tests |
+| `onDeadLetter` | – | A message ran out of attempts |
+| `onError` | – | The worker itself failed, e.g. database unreachable |
+
+| Method | |
+|---|---|
+| `on(topic, handler)` | Register a handler |
+| `emit(topic, payload, options?)` | Store an event |
+| `emitWithin(tx, topic, payload, options?)` | Store an event inside a transaction |
+| `start()` / `stop()` | Run, or gracefully stop, the background worker |
+| `processOnce()` | Deliver one batch → `{ claimed, delivered, retried, dead }` |
+| `deadLetters(limit?)` / `redrive(ids?)` | Inspect and replay failed messages |
+| `wake()` | Check for messages now |
+
+</details>
+
+<details>
+<summary><b>Errors</b> (all extend <code>DuraboltError</code>)</summary>
+
+| Error | When |
+|---|---|
+| `IdempotencyConflictError` | A duplicate waited longer than `waitForPendingMs` |
+| `ResultPersistenceError` | The operation succeeded, but its result could not be saved. Do not repeat it blindly; see `error.result` |
+| `SignatureVerificationError` | Missing, invalid or expired signature |
+| `DeliveryError` | A webhook receiver did not answer 2xx; see `error.status` |
+| `NoHandlerError` | No handler for a topic |
+| `PermanentError` | *Thrown by you* to dead-letter a message without retries |
+| `WorkflowError` | Invalid step name, a rolled-back run, or failed compensations |
+
+</details>
+
+---
+
+## Contributing
 
 ```bash
 npm install
-npm run typecheck
-npm run build
-npm run test:watch
-
-# Chaos tests (requires Postgres with schema installed)
-psql $DATABASE_URL -f chaos/setup.sql
-npm run test:chaos
-
-npm run benchmark
-
-npm version patch   # or minor, major
-git push --follow-tags
+npm run typecheck && npm run build && npm test
 ```
 
----
+Issues and pull requests are welcome; a Fastify adapter and MySQL or SQLite stores would be great additions. See [CONTRIBUTING.md](https://github.com/RahulChoudhary05/durabolt/blob/main/CONTRIBUTING.md), the [changelog](https://github.com/RahulChoudhary05/durabolt/blob/main/CHANGELOG.md) and the [design notes](https://github.com/RahulChoudhary05/durabolt/blob/main/docs/design-0.1.6.md).
+
+If durabolt saved you from a double charge, a ⭐ on [GitHub](https://github.com/RahulChoudhary05/durabolt) helps others find it.
 
 ## License
 

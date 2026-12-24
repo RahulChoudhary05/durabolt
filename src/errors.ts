@@ -47,10 +47,46 @@ export class NoHandlerError extends DuraboltError {
 /** Thrown for HTTP webhook deliveries that return a non-2xx response. */
 export class DeliveryError extends DuraboltError {
   readonly status?: number;
-  constructor(message: string, status?: number) {
+  /** Delay the receiver asked for via `Retry-After`, in ms. */
+  readonly retryAfterMs?: number;
+  constructor(message: string, status?: number, retryAfterMs?: number) {
     super(message);
     this.name = "DeliveryError";
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+/**
+ * Throw this from an {@link Outbox} handler when retrying cannot help (invalid
+ * payload, deleted account, …). The message is dead-lettered immediately
+ * instead of using up its remaining attempts.
+ */
+export class PermanentError extends DuraboltError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "PermanentError";
+  }
+}
+
+/**
+ * Thrown by {@link once} when the operation **succeeded** but its result could
+ * not be saved (database down, or a result that is not JSON-serialisable). The
+ * side-effect has happened: do not blindly run it again. The value is available
+ * on {@link result}, and the underlying failure on `cause`.
+ */
+export class ResultPersistenceError extends DuraboltError {
+  readonly key: string;
+  readonly result: unknown;
+  constructor(key: string, result: unknown, cause: unknown) {
+    super(
+      `The operation for idempotency key "${key}" succeeded, but its result could not be saved. ` +
+        `Do not retry it blindly: the side-effect has already happened.`,
+      { cause },
+    );
+    this.name = "ResultPersistenceError";
+    this.key = key;
+    this.result = result;
   }
 }
 

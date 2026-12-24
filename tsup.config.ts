@@ -5,6 +5,7 @@ export default defineConfig({
     index: "src/index.ts",
     "stores/postgres": "src/stores/postgres.ts",
     "adapters/express": "src/adapters/express.ts",
+    "adapters/web": "src/adapters/web.ts",
     "conformance/index": "src/conformance/index.ts",
   },
   format: ["esm", "cjs"],
@@ -18,14 +19,12 @@ export default defineConfig({
   sourcemap: false,
   clean: true,
   treeshake: true,
-  splitting: false,
+  // Entry points share chunks, so nothing ships twice and error classes keep one
+  // identity: an error thrown by `./web` is `instanceof` the class from `.`.
+  splitting: true,
   minify: false,
-  // Keep optional peers external so the core stays install-light and we never
-  // bundle a third party's code into our tarball. `vitest` is only referenced by
-  // the `./conformance` test helper, which runs inside the consumer's own vitest
-  // process — bundling it would ship the entire test framework (chai/sinon/…) in
-  // the published package. Leave it external so it resolves at the consumer.
-  external: ["pg", "express", "vitest"],
+  // `pg` is an optional peer: resolve it from the consumer, never bundle it.
+  external: ["pg"],
   outExtension({ format }) {
     return { js: format === "cjs" ? ".cjs" : ".js" };
   },

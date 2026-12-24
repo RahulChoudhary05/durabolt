@@ -14,3 +14,5 @@ coverage/
 # Local tooling binaries — never commit
 snyk.exe
 *.exe
+*.zip
+*.tgz

@@ -26,6 +26,23 @@ It demonstrates, in a single process:
 Expected output includes `gateway was called 1 time(s) total (expected: 1)` and
 a verified webhook log line.
 
+## web-standard.ts
+
+`withIdempotency()` and `verifyWebhookRequest()` with the standard `Request` and
+`Response`, as used by Next.js, Hono, Bun and others. No server needed:
+
+```bash
+npx tsx examples/web-standard.ts
+```
+
+## stripe-production-flow.ts
+
+A payment endpoint with monitoring, a health check and graceful shutdown:
+
+```bash
+npm run example:production
+```
+
 ## workflow-checkout.ts
 
 A durable-workflow demo (also in-memory, **no external services**) showing the

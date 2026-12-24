@@ -7,8 +7,9 @@
  *  - webhooks          signed, retried, verifiable webhook delivery
  *
  * The core (this entry) has zero runtime dependencies and ships with an
- * in-memory store. Import `durabolt/postgres` for the production store and
- * `durabolt/express` for framework helpers.
+ * in-memory store. Import `durabolt/postgres` for the production store,
+ * `durabolt/express` for Express/Connect middleware, and `durabolt/web` for
+ * frameworks built on the standard `Request`/`Response` (Next.js, Hono, …).
  */
 
 export { once } from "./idempotency.js";
@@ -28,12 +29,15 @@ export {
   buildSignatureHeader,
   parseSignatureHeader,
   verify,
+  verifyStandardWebhook,
   SIGNATURE_HEADER,
   VERSION,
 } from "./webhooks.js";
 export type {
   SendWebhookInput,
   VerifyOptions,
+  VerifyStandardOptions,
+  HeadersLike,
   DeliverOptions,
 } from "./webhooks.js";
 
@@ -48,6 +52,8 @@ export {
   SignatureVerificationError,
   NoHandlerError,
   DeliveryError,
+  PermanentError,
+  ResultPersistenceError,
   WorkflowError,
 } from "./errors.js";
 
@@ -57,6 +63,7 @@ export type {
   Store,
   Tx,
   SqlTx,
+  SqlExecutor,
   IdempotencyRecord,
   IdempotencyStatus,
   IdempotencyBeginResult,
@@ -64,4 +71,6 @@ export type {
   OutboxStatus,
   NewOutboxMessage,
   OutboxCounts,
+  OutboxListOptions,
+  PurgeResult,
 } from "./types.js";

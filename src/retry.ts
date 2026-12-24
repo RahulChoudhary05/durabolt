@@ -23,7 +23,13 @@ const DEFAULTS: Required<BackoffOptions> = {
  * thundering-herd retries.
  */
 export function backoff(attempt: number, options: BackoffOptions = {}): number {
-  const { baseMs, maxMs, factor, jitter } = { ...DEFAULTS, ...options };
+  // Destructuring defaults, unlike a spread, also cover an explicit `undefined`.
+  const {
+    baseMs = DEFAULTS.baseMs,
+    maxMs = DEFAULTS.maxMs,
+    factor = DEFAULTS.factor,
+    jitter = DEFAULTS.jitter,
+  } = options;
   const raw = baseMs * Math.pow(factor, Math.max(0, attempt - 1));
   const capped = Math.min(raw, maxMs);
   if (jitter <= 0) return Math.round(capped);

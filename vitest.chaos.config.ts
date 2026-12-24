@@ -51,11 +51,8 @@ export default defineConfig({
     testTimeout: 60000,
     hookTimeout: 30000,
     pool: "forks",
-    poolOptions: {
-      forks: {
-        singleFork: true,
-      },
-    },
+    // Every scenario resets the same tables, so files must not run in parallel.
+    fileParallelism: false,
     // Forwarded into the forked test workers (and, in turn, the worker child
     // processes spawned by the chaos scenarios).
     env: {

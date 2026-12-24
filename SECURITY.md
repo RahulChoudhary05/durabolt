@@ -21,7 +21,8 @@ You should receive a response within 48 hours. If not, follow up.
 
 - The `@rahulchoudhary05/durabolt` npm package
 - The `src/` source code
-- Webhook signature verification (`verify`, `constantTimeEqualHex`)
+- Webhook signature verification (`verify`, `verifyStandardWebhook`, `verifyWebhook`, `verifyWebhookRequest`)
+- HTTP idempotency adapters (`idempotency`, `withIdempotency`)
 - Store implementations (`MemoryStore`, `PostgresStore`)
 
 ## Out of scope
@@ -46,10 +47,19 @@ We follow coordinated disclosure:
 | 0.x     | ✅ Yes    |
 
 
+## Your responsibilities
+
+- **Set `scope` on multi-user APIs** so idempotency keys are separated by user.
+- **Isolate webhook egress** if customers choose the URLs (SSRF): use a proxy via
+  `fetchImpl`, or a network without access to internal services.
+- **Protect the outbox table**: it holds webhook payloads and signing secrets.
+
 ## Security guarantees
 
 - HMAC-SHA256 signatures with constant-time comparison (`timingSafeEqual`)
 - Timestamp-based replay protection with configurable tolerance
 - 256-bit cryptographically secure secrets via `crypto.randomBytes`
+- Empty or missing secrets are rejected instead of verifying forgeable signatures
+- Webhook redirects are never followed
 - No runtime dependencies (smaller attack surface)
 - TypeScript strict mode enabled across all source

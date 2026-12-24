@@ -56,8 +56,10 @@ export interface RunWorkflowOptions extends OnceOptions {
    *  - `"resume"` (default): leave completed steps persisted and rethrow, so a
    *    re-run with the same `runId` continues from the failed step.
    *  - `"compensate"`: run each completed step's `compensate` in reverse order
-   *    (exactly-once), then rethrow — an all-or-nothing saga. A compensated run
-   *    is terminal; use a fresh `runId` to attempt the operation again.
+   *    (exactly-once), then rethrow — an all-or-nothing saga. A rolled-back run
+   *    is terminal: running the same `runId` again starts no new steps, it only
+   *    finishes compensations that had not succeeded yet and rejects. Use a
+   *    fresh `runId` to attempt the operation again.
    */
   onError?: "resume" | "compensate";
 }
@@ -82,6 +84,11 @@ function stepKey(runId: string, name: string): string {
 
 function compensateKey(runId: string, name: string): string {
   return `durabolt:wf:${runId}:compensate:${name}`;
+}
+
+/** Records that a run started rolling back, and why. */
+function rollbackKey(runId: string): string {
+  return `durabolt:wf:${runId}:rollback`;
 }
 
 /**
@@ -129,6 +136,18 @@ export async function runWorkflow<T>(
   const { onError = "resume", ...workflowOnce } = options;
   const completed: CompletedStep[] = [];
   const seen = new Set<string>();
+  const running = new Set<Promise<unknown>>();
+
+  // A run that began rolling back must never move forward again: its earlier
+  // steps have been (or are being) undone.
+  const rollback =
+    onError === "compensate" ? await store.idempotencyGet(rollbackKey(runId)) : null;
+  const rolledBack = rollback
+    ? new WorkflowError(
+        `Workflow "${runId}" was rolled back and cannot continue; use a new runId. ` +
+          `Original failure: ${(rollback.response as { reason?: string } | null)?.reason ?? "unknown"}`,
+      )
+    : null;
 
   const wf: Workflow = {
     runId,
@@ -146,20 +165,43 @@ export async function runWorkflow<T>(
       const { compensate, ...stepOnce } = stepOptions;
       const onceOptions: OnceOptions = { ...STEP_DEFAULTS, ...workflowOnce, ...stepOnce };
 
-      const result = await once(store, stepKey(runId, name), fn, onceOptions);
-      completed.push({ name, result, compensate: compensate as CompletedStep["compensate"] });
-      return result;
+      const record = (result: S) => {
+        completed.push({ name, result, compensate: compensate as CompletedStep["compensate"] });
+        return result;
+      };
+
+      if (rolledBack) {
+        const stored = await store.idempotencyGet(stepKey(runId, name));
+        if (stored?.status !== "completed") throw rolledBack;
+        return record(stored.response as S);
+      }
+
+      const execution = once(store, stepKey(runId, name), fn, onceOptions).then(record);
+      running.add(execution);
+      try {
+        return await execution;
+      } finally {
+        running.delete(execution);
+      }
     },
   };
 
   try {
-    return await body(wf);
+    const result = await body(wf);
+    if (!rolledBack) return result;
   } catch (error) {
     if (onError === "compensate") {
+      // Steps started in parallel may still be running; they need undoing too.
+      while (running.size > 0) await Promise.allSettled(running);
+      const reason = error instanceof Error ? error.message : String(error);
+      await once(store, rollbackKey(runId), async () => ({ reason }), STEP_DEFAULTS);
       await runCompensations(store, runId, completed, error);
     }
     throw error;
   }
+  // Every step had completed, yet the run is marked as rolled back.
+  await runCompensations(store, runId, completed, rolledBack);
+  throw rolledBack;
 }
 
 /**
